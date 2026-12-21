@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use crate::string::String;
+
+/// A non-UTF-8 file reports Darwin EILSEQ.
+pub fn read_to_string(path: &str) -> Result<String, isize> {
+    match super::read(path) {
+        Err(error) => Err(error),
+        Ok(data) => match String::from_utf8(data) {
+            Ok(text) => Ok(text),
+            Err(_) => Err(-92),
+        },
+    }
+}

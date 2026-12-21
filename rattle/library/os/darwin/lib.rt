@@ -1,0 +1,15 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Darwin Stage 0 host services. intrinsics.rt comes from library/os/src.
+#![targets("aarch64-macos")]
+
+mod intrinsics;
+pub use intrinsics::{atomic_load, atomic_store, compare_exchange, fetch_add, swap};
+pub use intrinsics::{timed_wait, wait, wake_all};
+pub use core::darwin::{close, getpid, open, read, write};
+
+/// Open an existing NUL-terminated path for reading. Keep the descriptor out
+/// of child processes. Darwin's O_CLOEXEC differs from Linux's.
+pub unsafe fn open_read(path: *const u8) -> isize {
+    unsafe { open(path, 0x0100_0000, 0) }
+}

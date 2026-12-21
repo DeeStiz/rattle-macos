@@ -1,0 +1,30 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use super::{host, INTERRUPTED, IO_ERROR};
+use core::operations::{addr, with_addr};
+
+/// Read at most size bytes. A short read is successful. The buffer must be
+/// writable for size bytes. A zero result on a nonempty request means EOF.
+pub unsafe fn read(fd: i32, bytes: *mut u8, size: usize) -> isize {
+    loop {
+        let n = unsafe { host::read(fd, bytes, size) };
+        if n != INTERRUPTED { return n; }
+    }
+}
+
+/// Return zero on success or a negative errno. The buffer must remain
+/// readable for size bytes. An interrupted write may have made progress.
+pub unsafe fn write_all(fd: i32, bytes: *const u8, size: usize) -> isize {
+    let mut done = 0usize;
+    while done < size {
+        let next = unsafe { with_addr(bytes, addr(bytes) + done) };
+        let n = unsafe { host::write(fd, next, size - done) };
+        if n == 0 { return IO_ERROR; }
+        if n > 0 {
+            done += n as usize;
+        } else if n != INTERRUPTED {
+            return n;
+        }
+    }
+    0
+}

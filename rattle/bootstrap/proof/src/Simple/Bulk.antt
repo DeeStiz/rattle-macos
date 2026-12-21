@@ -50,7 +50,7 @@ from RattleMiniProof.Machine.Meaning use
     AllIn, CanCompute, CanRun, after, compared, value as value_of, written
 from RattleMiniProof.Machine.Scene use CanRunIn, Is, Scene, after_in
 from RattleMiniProof.Objects.Claims use SameOutside
-from RattleMiniProof.Operands.Places use number_value, on_x86, pointer_is, usize_is
+from RattleMiniProof.Operands.Places use number_value, on_x86, places_in, pointer_is, usize_is
 from RattleMiniProof.Operands.Reading use local_found, read_word_is
 from RattleMiniProof.Simple.Bulk.Ordering use are_digits, gives_order
 from RattleMiniProof.Simple.Claims use IsSimple
@@ -80,7 +80,7 @@ mod _ {A B : Type 0} (f : A → Option B) where
       let (_, _, more) = bind_found (f a) _ found in
       let (_, _, same) = bind_found (traverse f rest) _ more in absurd (cc only same)
 
-  three_of : (list : List A) (x y z : B)
+  pub three_of : (list : List A) (x y z : B)
       → traverse f list ≡ some [ x, y, z ]
       → (a b c : A) × (list ≡ [ a, b, c ]) × (f a ≡ some x) × (f b ≡ some y) × (f c ≡ some z)
   three_of list x y z found =
@@ -89,7 +89,7 @@ mod _ {A B : Type 0} (f : A → Option B) where
       let (c, rest, is_c, has_c, end) = first_of one z _ last in
       (a, b, c, rw (is_a, is_b, is_c, none_of rest end), has_a, has_b, has_c)
 
-three_words :
+pub three_words :
     (context : Context) (plan places : _) (to : Object) (op : BulkOp) (words : List Word)
     (command : Command)
     → run_bulk context plan places to op words ≡ some command
@@ -98,7 +98,7 @@ three_words _ _ _ _ _ [ x, y, z ] _ _ = (x, y, z, refl)
 three_words _ _ _ _ copy_bytes _ _ never = absurd (cc only never)
 three_words _ _ _ _ _ _ _ never = absurd (cc only never)
 
-three_values : (context : Context) (op : BulkOp) (values : List Value) (it : Transfer)
+pub three_values : (context : Context) (op : BulkOp) (values : List Value) (it : Transfer)
     → bulk_transfer context op values ≡ some it
     → (first : Pointer) × (second count : Value) × (values ≡ [ ptr first, second, count ])
       × (bind (as_usize context count) (transfer_of op first second) ≡ some it)
@@ -106,18 +106,18 @@ three_values _ _ [ ptr first, second, count ] _ found = (first, second, count, r
 three_values _ _ _ _ never = absurd (cc only never)
 
 mod _ (to room : ℕ) (new old : ℕ → ℕ) where
-  written_inside : (i : ℕ) → i < room → written to room new old (to + i) ≡ new i
+  pub written_inside : (i : ℕ) → i < room → written to room new old (to + i) ≡ new i
   written_inside i inside =
       let is_in : in_range (range to room) (to + i) ≡ true = grind_qf only inside in
       rw is_in (ap new omega)
 
-  written_outside : SameOutside to room (written to room new old) old
+  pub written_outside : SameOutside to room (written to room new old) old
   written_outside address outside =
       let is_out : in_range (range to room) address ≡ false = grind_qf only outside in rw is_out
 
 mod _ (scene : Scene) (x y z : Word) (to from count : ℕ) (is_to : Is scene x to)
     (is_from : Is scene y from) (is_count : Is scene z count) where
-  moves :
+  pub moves :
       AllIn scene.rights.may_write to count
       → AllIn scene.rights.may_read from count
       → CanRunIn scene (move_bytes x y z)
@@ -244,7 +244,8 @@ mod _ {linked : Linked} {this : Activation linked} {scope : Scope this} {locals 
         → Meaning.read this.context locals operand ≡ some (ptr pointer)
         → PublicIn this h.memory pointer.provenance
     is_known operand word pointer is_word is_value =
-        (pointer_is (view_of now) operand word (ptr pointer) is_word is_value pointer refl).1
+        (pointer_is (places_in (view_of now)) operand word (ptr pointer) is_word is_value pointer
+          refl).1
 
     copies : (from : Pointer)
         → Meaning.read this.context locals b ≡ some (ptr from)
@@ -268,7 +269,8 @@ mod _ {linked : Linked} {this : Activation linked} {scope : Scope this} {locals 
                 } in
                 moves (scene_in view) x y z _ _ count (points view a x first is_x is_first)
                   (points view b y from is_y is_from)
-                  (usize_is view c z size is_z is_size count is_count).0 stored.can_write
+                  (usize_is (places_in view) c z size is_z is_size count is_count).0
+                  stored.can_write
                   (touched_is_readable stored.hidden are_mirs touched
                     λ at low high. stored.keeps_touched at (has.are_touched at low high)))
               next)
@@ -300,7 +302,7 @@ mod _ {linked : Linked} {this : Activation linked} {scope : Scope this} {locals 
                   stored.hidden in
               fills (scene_in view) x y z _ _ count (points view a x first is_x is_first)
                 (read_word_is view b y (int u8 (pos n)) _ is_y is_int refl).0
-                (usize_is view c z size is_z is_size count is_count).0 stored.can_write)
+                (usize_is (places_in view) c z size is_z is_size count is_count).0 stored.can_write)
             (subst⁻¹ Then (some-injective _ command code) next))
     does compare_bytes (ptr other) it command is_second is_it code next =
         let both = λ (left right : Bytes). finally (comparing count left right) in
@@ -324,7 +326,7 @@ mod _ {linked : Linked} {this : Activation linked} {scope : Scope this} {locals 
                         compares (scene_at later) x y z _ _ count
                           (points view a x first is_x is_first)
                           (points view b y other is_y is_second)
-                          (usize_is view c z size is_z is_size count is_count).0
+                          (usize_is (places_in view) c z size is_z is_size count is_count).0
                           (touched_is_readable hidden has_left.are_mirs touched λ at low high.
                             has_right.keeps_touched at (has_left.are_touched at low high))
                           (touched_is_readable hidden has_right.are_mirs touched

@@ -189,6 +189,9 @@ marker_offset _ LocalsAlign = 4096
 mod _ (hints : Hints) where
   abbrev pub sections_for : Item → List Batches
   sections_for (function_item _) = [ hints.text ]
+  -- x86 stores relocated descriptors in data and Darwin uses relative offsets in text.
+  sections_for (descriptor_item _) = [ hints.variables, hints.text ]
+  sections_for (table_item _) = [ hints.variables, hints.rodata, hints.bss, hints.text ]
   sections_for (local_item _) = [ hints.locals ]
   sections_for (routine_item _) = [ hints.text, hints.bss ]
   sections_for _ = [ hints.variables, hints.rodata, hints.bss ]

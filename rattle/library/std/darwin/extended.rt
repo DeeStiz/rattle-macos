@@ -1,0 +1,9 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Darwin host services for the compiler bootstrap.
+mod host;
+pub mod io;
+pub mod fs;
+
+const INTERRUPTED: isize = -4;
+const IO_ERROR: isize = -5;

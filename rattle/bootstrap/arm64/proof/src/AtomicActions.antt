@@ -1,0 +1,581 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Connect the denotation of atomic requests to the emitted ARM64 sequences.
+from Rattle.assembler.specs.Lemmas.Bytes use load-lt
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.assembler.specs.Instructions use Bits16, Bits32, Bits64, Bits8, Width
+from Rattle.assembler.specs.Machine use byte_count
+from Rattle.x64_refinement.specs.Convention use Holds, word_bytes
+from Rattle.x64_refinement.specs.Lemmas.Values use holds_unit, holds_weaken, represents_of_holds
+from RattleArm64.Step use Registers, read_sp
+from RattleArm64.Syntax use AtomicSize, a1, a2, a4, a8, atomic_size_bytes
+from RattleDenotation.Context use Action, Context, concrete, performs
+from RattleDenotation.Denotation use
+    Flow, finish_with, or_fault, run_action, run_rvalue, run_statement
+from RattleDenotation.Expressions use Locals, evaluate, read
+from RattleDenotation.Intrinsics use atomic_layout, fetched, intrinsic_action
+use RattleDenotation.Operations as O
+from RattleDenotation.Operations use AtomicAnswer, AtomicOp, on_world
+from RattleFunction.Agreement use Encodes, IsPublic, IsWellFormed
+from RattleFunction.Operations use IsShared, at_builtin, atomic_access, is_atomic, perform_atomic
+from RattleFunction.Processor use Cpu, atomic
+from RattleFunction.Proofs.Frame use Grows, stays_encoded, stays_public
+from RattleFunction.Proofs.Moves use public_is_shared
+from RattleFunction.Simulation use assumes
+from RattleLanguage.Bytes use Bytes, range, read_digits, read_number
+from RattleLanguage.Layout use Layout
+from RattleLanguage.Options use bind, traverse
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Syntax use
+    BinaryOp, Intrinsic, Local, Operand, Ordering, Ty, add, assign, atomic_load, atomic_store,
+    compare_exchange, fetch, intrinsic, local_types, swap, wrapping
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Pointer, Value, byte, no_provenance, ptr, uninit, unit, width
+from RattleMachine.Thread use Computation, Thread
+from RattleMemory.Memory use Memory
+from RattleMemory.Result use done
+from RattleMini.Code use Code, ◌++◌
+from RattleMini.Frames use Home
+from RattleMini.Objects use as_integer, width_for
+from RattleMini.Simple use simple
+from RattleMini.Statements.Calls use Passed, a_number, address_at, as_word, word_at
+from RattleMiniArm64.A64 use r_sec
+from RattleMiniArm64.Code use emit
+from RattleMiniArm64.Control use intrinsic_code, run_statement as compile_statement, simply
+from RattleMiniArm64.Statements.Atomics use
+    at_pointer, atomic_width, exchange_code, load_code, rmw_op, to_atomic_size, update_code
+from RattleMiniArm64.Statements.Calls use keep_result, put
+from RattleMiniArm64Proof.AtomicMemory use
+    Observed, add_effect, cas_effect, load_effect, store_effect, swap_effect
+use RattleMiniArm64Proof.AtomicOperands as Args
+from RattleMiniArm64Proof.AtomicOperands use Inputs, sequence_runs
+from RattleMiniArm64Proof.AtomicSync use deliver, match_access
+from RattleMiniArm64Proof.Atomics use
+    Operation, acquire, compare, exchange, increment, opcode, rights
+from RattleMiniArm64Proof.Calling use caller_for
+from RattleMiniArm64Proof.Invariant use
+    Activation, At, Described, GoalArm64, Ready, Scope, encoding_in, frame_pointer, is_ordered
+from RattleMiniArm64Proof.Passing use word_found
+from RattleMiniArm64Proof.Placed use AtArm64, valid_code
+from RattleMiniArm64Proof.Simple use faulted, on_arm64
+from RattleMiniArm64Proof.TargetBridge use concrete_as_x86, ctx_as_x86, evaluate_as_x86, read_as_x86
+from RattleMiniArm64Proof.WordResult use Continuation
+from RattleMiniProof.Control.Atomics.Spelling use
+    IsPlain, IsTotal, Spells, atomic_is_plain, decodes, encodes, fetched_holds, small_fits,
+    spelled_number
+from RattleMiniProof.Control.Passing use FitsWord, InPlan, passed_word
+from RattleMiniProof.Invariant use Heap
+from RattleMiniProof.Machine.Placed use past
+from RattleMiniProof.Operands.Places use by_option
+from RattleTrees.Node use op as tree_op
+from RattleTrees.Proofs.Tree use bind_assoc, fault-bind, node-bind, root-node
+from RattleTrees.Tree use ◌>>=◌
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+size_eq : (w : Width) → atomic_size_bytes (to_atomic_size w) ≡ byte_count w
+size_eq Bits8 = refl
+size_eq Bits16 = refl
+size_eq Bits32 = refl
+size_eq Bits64 = refl
+
+abbrev pub supported_atomic : Intrinsic → List Operand → Bool
+supported_atomic (atomic_load _ _) [ _ ] = true
+supported_atomic (atomic_store _ _) [ _, _ ] = true
+supported_atomic (swap _ _) [ _, _ ] = true
+supported_atomic (compare_exchange _ _) [ _, _, _ ] = true
+supported_atomic (fetch (add wrapping) _ _) [ _, _ ] = true
+supported_atomic _ _ = false
+
+divides : (sz : AtomicSize) → 8 % atomic_size_bytes sz ≡ 0
+divides a1 = refl
+divides a2 = refl
+divides a4 = refl
+divides a8 = refl
+
+abbrev AreRead : (Operand → Option Value) → List Operand → List Value → Type 0
+AreRead _ [] [] = Unit
+AreRead read_one (a ∷ operands) (value ∷ values) =
+    (read_one a ≡ some value) × AreRead read_one operands values
+AreRead _ _ _ = ⊥
+
+are_read : (read_one : Operand → Option Value) (operands : List Operand) (values : List Value)
+    → traverse read_one operands ≡ some values
+    → AreRead read_one operands values
+are_read read_one [] values found = subst (AreRead read_one []) (some-injective _ _ found) tt
+are_read read_one (a ∷ operands) values found =
+    let (value, is_read, more) = bind_found (read_one a) _ found in
+    let (others, are, same) = bind_found (traverse read_one operands) _ more in
+    subst (AreRead read_one (a ∷ operands)) (some-injective _ _ same)
+      (is_read, are_read read_one operands others are)
+
+abbrev or_uninit : Option Bytes → Bytes
+or_uninit new = elim new [ some bytes ↦ bytes | none ↦ λ _. uninit ]
+
+mod _ {image_base : ℕ} (this : Activation image_base) (scope : Scope this) (target : Local)
+    (home : Home) (listed : this.prepared.plan.home target ≡ some home) (locals : Locals)
+    (rest : Flow → Computation) (goal : GoalArm64 this) (h : Heap) (pc : ℕ) (cpu : Cpu Registers)
+    (ready : Ready this scope locals h.memory cpu) where
+  abbrev c : Context
+  c = ctx_as_x86 this.prepared.context
+
+  abbrev Has : Memory → Value → ℕ → Type 0
+  Has m value n = Holds c.declarations (encoding_in this m) value (word_bytes n)
+
+  abbrev word : Passed → ℕ
+  word = passed_word (frame_pointer this) cpu.bytes
+
+  abbrev Acts : Option Action → Type 0
+  Acts action =
+      At this goal scope.frames (run_action action >>= caller_for this locals target rest) h pc cpu
+
+  mod _ (kind : Operation) (sz : AtomicSize) (order : Ordering) (pointer : Pointer) (p : Passed)
+      (args : Inputs this kind) (o : AtomicOp) (answer : AtomicAnswer o → Option Value)
+      (decode : Bytes → Option Value) where
+    abbrev count : ℕ
+    count = atomic_size_bytes sz
+
+    abbrev req : O.Builtin
+    req = on_world (O.atomic order o pointer count)
+
+    abbrev children : AtomicAnswer o → Computation
+    children a = or_fault (answer a) >>= caller_for this locals target rest
+
+    abbrev onward : Bytes → Computation
+    onward old = or_fault (decode old) >>= caller_for this locals target rest
+
+    abbrev code_for : Code
+    code_for = put r_sec p ++ Args.setup this args (emit (opcode kind sz) ++ keep_result home)
+
+    start :
+        InPlan this.prepared.plan p
+        → Args.planned this args
+        → word p ≡ pointer.address
+        → IsPublic (Described this) h.memory pointer.provenance
+        → ((s : Cpu Registers)
+            → read_sp s.registers r_sec ≡ pointer.address
+            → rights s sz kind
+              ≡ atomic (atomic_access this.host.setting order o true (range pointer.address count)))
+        → ((m : Memory) (s : Cpu Registers) (thread : Thread) (memory : Memory)
+            → Grows this.host.setting h.memory m
+            → Ready this scope locals m s
+            → IsWellFormed this.host.setting m s.bytes
+            → IsShared m pointer
+            → read_sp s.registers r_sec ≡ pointer.address
+            → Args.loaded this args cpu s.registers
+            → perform_atomic (at_builtin req children this.site.callers) m ≡ done (thread, memory)
+            → Observed this scope locals m s sz kind onward thread memory)
+        → ((old : Bytes) (memory : Memory) (n : ℕ) (value : Value)
+            → Spells (encoding_in this memory) count old n
+            → decode old ≡ some value
+            → Has memory value n × FitsWord value)
+        → AtArm64 this.host.setting.image code_for pc
+        → Continuation this scope (past code_for pc) rest goal
+        → Acts (performs req answer)
+    start pin planned addr public allows changes gives placed next cur thread mem frames _ current
+          at =
+        assumes λ valid.
+          let request : cur.thread ≡ at_builtin req children this.site.callers =
+            rw
+              (node-bind (tree_op (inl req) λ a. or_fault (answer a))
+                  (caller_for this locals target rest),
+                root-node (tree_op (inl req) children))
+              at thread in
+          let access = atomic_access this.host.setting order o true (range pointer.address count) in
+          let now : Ready this scope locals cur.memory cur.cpu = rw (mem, current) ready in
+          sequence_runs this kind sz access scope locals target home rest goal cur p args pc listed
+            pin planned now (rw current at)
+            (λ later meta still bytes address values.
+              let here = meta.thread ∙ request in
+              let same = meta.memory ∙ mem in
+              let wf : IsWellFormed this.host.setting later.memory later.cpu.bytes =
+                rw (meta.memory, bytes) valid.0 in
+              let location : read_sp later.cpu.registers r_sec ≡ pointer.address =
+                grind_qf only (still.registers.words.0 r_sec omega, address, current, addr) in
+              match_access this scope locals later still wf kind sz access target home rest goal
+                onward (allows later.cpu location)
+                (rw (here, same)
+                  (is_atomic (public_is_shared (Described this) h.memory pointer public)
+                    (divides sz) true))
+                (rw (here, meta.frames, frames) refl)
+                (λ before th m thread_eq regs grows frame valid_now performed.
+                  let advance : Grows this.host.setting h.memory before.memory = rw same at grows in
+                  changes before.memory before.cpu th m advance frame valid_now
+                    (public_is_shared (Described this) before.memory pointer
+                      (stays_public (Described this) advance _ public))
+                    (rw regs location) (rw (regs, ← current) values)
+                    (rw (thread_eq, here) at performed))
+                λ after old th fr aligned spells.
+                  deliver this scope locals later still wf kind sz access target home rest goal
+                    onward after listed fr aligned (decode old) th
+                    λ v found. gives old after.memory _ v spells found)
+            placed next
+
+  small : (it : Passed) → word it < 2 ^ 64
+  small (word_at depth) = omega only (load-lt 8 (frame_pointer this - depth) cpu.bytes)
+  small (address_at _) = omega only ((is_ordered this).is_low)
+  small (a_number _) = omega
+
+  no_action : Acts none
+  no_action = rw (fault-bind _) (faulted this scope goal h pc cpu)
+
+  if_found : {A : Type 0} (opt : Option A) (then : A → Option Action)
+      → ((a : A) → opt ≡ some a → Acts (then a))
+      → Acts (bind opt then)
+  if_found opt then go = by_option opt (λ bad. rw bad no_action) λ a ok. rw ok (go a ok)
+
+  abbrev plan : RattleMini.Frames.Plan
+  plan = this.prepared.plan
+
+  pick : (a : Operand) (it : Passed) (v : Value) (act : Option Action)
+      → as_word this.prepared.context plan a ≡ some it
+      → read c locals a ≡ some v
+      → (InPlan plan it → Has h.memory v (word it) → Acts act)
+      → Acts act
+  pick a it v act passed reads go cur thread mem frames touched current at = assumes λ valid.
+      let wf : IsWellFormed this.host.setting h.memory cpu.bytes = rw (mem, current) at valid.0 in
+      let (pin, held, _) =
+        word_found this {h = h} a it v
+          (sym (read_as_x86 this.prepared.context (on_arm64 this) locals a) ∙ reads) passed ready
+          wf in
+      go pin held cur thread mem frames touched current at
+
+  pointing :
+      (ty : Ty) (a : Operand) (pointer : Pointer) (more : AtomicSize → Option Code) (code : Code)
+      (action : Layout → Option Action)
+      → at_pointer this.prepared.context plan ty home a more ≡ some code
+      → read c locals a ≡ some (ptr pointer)
+      → AtArm64 this.host.setting.image code pc
+      → Continuation this scope (past code pc) rest goal
+      → ((own : Concrete) (layout : Layout) (w : Width) (p : Passed) (tail : Code)
+          → IsPlain c.declarations own layout w
+          → more (to_atomic_size w) ≡ some tail
+          → InPlan plan p
+          → word p ≡ pointer.address
+          → IsPublic (Described this) h.memory pointer.provenance
+          → AtArm64 this.host.setting.image (put r_sec p ++ tail) pc
+          → Continuation this scope (past (put r_sec p ++ tail) pc) rest goal
+          → Acts (action layout))
+      → Acts (bind (atomic_layout c ty) action)
+  unfolding at_pointer atomic_width
+  pointing ty a pointer more code action built reads placed next go =
+      let (p, passed, rest_code) = bind_found (as_word this.prepared.context plan a) _ built in
+      let (tail, choose, same) =
+        bind_found (bind (atomic_width this.prepared.context plan ty home) more) _ rest_code in
+      let (sz, sized, emitted) =
+        bind_found (atomic_width this.prepared.context plan ty home) more choose in
+      let (own, concrete_ty, has_width) =
+        bind_found (bind (concrete this.prepared.context ty) as_integer) _ sized in
+      let (w, width_ok, sz_eq) = bind_found (width_for (width own / 8)) _ has_width in
+      let width_is : bind (bind (concrete c ty) as_integer) (λ t. width_for (width t / 8))
+          ≡ some w =
+        rw (concrete_as_x86 this.prepared.context (on_arm64 this) ty, concrete_ty) width_ok in
+      let same_code = some-injective (put r_sec p ++ tail) code same in
+      if_found (atomic_layout c ty) action λ layout found.
+        let (inner, facts) = atomic_is_plain c refl ty layout w found width_is in
+        pick a p (ptr pointer) _ passed reads λ pin held.
+          let (_, addr, public) =
+            represents_of_holds c.declarations refl (Described this) h.memory (word p) (ptr pointer)
+              _ refl (small p) held in
+          go inner layout w p tail facts (rw (some-injective _ _ sz_eq) emitted) pin addr public
+            (rw same_code placed) (rw same_code next)
+
+  still_has : {later : Memory} {value : Value} {word : ℕ}
+      → Grows this.host.setting h.memory later
+      → Has h.memory value word
+      → Has later value word
+  still_has grows = holds_weaken (stays_encoded (Described this) grows)
+
+  gives_old : {own : Concrete} {layout : Layout} {w : Width}
+      → IsPlain c.declarations own layout w
+      → (old : Bytes) (memory : Memory) (word : ℕ) (value : Value)
+      → (true ≡ true → Spells (Encodes (Described this) memory) (byte_count w) old word)
+      → layout.decode old ≡ some value
+      → Has memory value word × FitsWord value
+  gives_old facts old memory word value spells found =
+      (decodes refl (Described this) memory facts word value old (spells refl) found,
+        small_fits value (facts.is_small old value found))
+
+  spells_change :
+      {own : Concrete} {layout : Layout} {w : Width} (op : BinaryOp) (value : Value) (y : ℕ)
+      (memory : Memory) (old : Bytes) (word total : ℕ)
+      → IsPlain c.declarations own layout w
+      → Has memory value y
+      → IsTotal op word y total
+      → word < 2 ^ 64
+      → Spells (Encodes (Described this) memory) (byte_count w) old word
+      → (new : Option Bytes)
+      → bind (bind (layout.decode old) λ it. fetched c op it value) (layout.encode 0) ≡ new
+      → Spells (Encodes (Described this) memory) (byte_count w) (or_uninit new) total
+  spells_change _ _ _ _ _ _ _ _ _ _ _ _ none _ = λ _ _. tt
+  spells_change {layout} op value y memory old word total facts held sum is_low spells (some bytes)
+        changes =
+      let (new, has_new, is_encoded) =
+        bind_found (bind (layout.decode old) λ it. fetched c op it value) _ changes in
+      let (first, is_decoded, is_fetched) = bind_found (layout.decode old) _ has_new in
+      encodes refl (Described this) memory facts total new bytes
+        (fetched_holds c refl (Described this) memory word y total op first value new sum is_low
+          (facts.is_small old first is_decoded)
+          (decodes refl (Described this) memory facts word first old spells is_decoded) held
+          is_fetched)
+        is_encoded
+
+  abbrev Operates : Intrinsic → List Operand → List Value → Type 0
+  Operates name operands values =
+      (code : Code)
+      → intrinsic_code this.host.places this.prepared.context plan this.prepared.result name
+          operands home scope.top
+        ≡ some code
+      → AtArm64 this.host.setting.image code pc
+      → Continuation this scope (past code pc) rest goal
+      → AreRead (read c locals) operands values
+      → Acts (intrinsic_action c name values)
+
+  loads : (order : Ordering) (ty : Ty) (a : Operand) (values : List Value)
+      → Operates (atomic_load order ty) [ a ] values
+  unfolding load_code
+  loads order ty a [ ptr pointer ] code built at next are =
+      pointing ty a pointer _ code _ built are.0 at next
+        λ own layout w p tail facts emitted pin addr public placed goes.
+          let sz = to_atomic_size w in
+          let same = some-injective _ tail emitted in
+          rw (facts.has_size, ← size_eq w)
+            (start acquire sz order pointer p Args.load O.atomic_load layout.decode layout.decode
+              pin tt addr public (λ _ here. rw here refl)
+              (λ m s th mem _ still valid shared here _.
+                load_effect this m s still.frame valid pointer shared sz here order _ th mem)
+              (λ old m n v spells. gives_old facts old m n v λ _. rw (size_eq w) at spells)
+              (rw same placed) (rw same goes))
+  loads _ _ _ _ _ _ _ _ _ = no_action
+
+  below : (w : Width) → 256 ^ byte_count w < 2 ^ 64 + 1
+  below Bits8 = omega
+  below Bits16 = omega
+  below Bits32 = omega
+  below Bits64 = omega
+
+  store_rights :
+      (order : Ordering) (new : Bytes) (pointer : Pointer) (sz : AtomicSize) (s : Cpu Registers)
+      → read_sp s.registers r_sec ≡ pointer.address
+      → rights s sz exchange
+        ≡ atomic (
+            atomic_access this.host.setting order
+              (O.atomic_store new)
+              true
+              (range pointer.address (atomic_size_bytes sz)))
+  store_rights Ordering.acquire_release _ _ _ _ here = rw here refl
+  store_rights Ordering.seq_cst _ _ _ _ here = rw here refl
+
+  stores : (order : Ordering) (ty : Ty) (a b : Operand) (values : List Value)
+      → Operates (atomic_store order ty) [ a, b ] values
+  unfolding update_code rmw_op
+  stores order ty a b [ ptr pointer, value ] code built at next are =
+      pointing ty a pointer _ code _ built are.0 at next
+        λ own layout w p tail facts emitted pin addr public placed goes.
+          let sz = to_atomic_size w in
+          let (it, passed, eq) = bind_found (as_word this.prepared.context plan b) _ emitted in
+          let same = some-injective _ tail eq in
+          pick b it value _ passed are.1.0 λ inside held.
+            if_found (layout.encode 0 value) _ λ new is_new.
+              rw (facts.has_size, ← size_eq w)
+                (start exchange sz order pointer p (Args.swap it) (O.atomic_store new)
+                  (λ _. some unit) (λ _. some unit) pin inside addr public
+                  (store_rights order new pointer sz)
+                  (λ m s th mem grows still valid shared here loaded.
+                    store_effect this m s still.frame valid pointer shared sz here order new
+                      (λ _. or_fault (some unit) >>= caller_for this locals target rest) th mem
+                      (rw (loaded, size_eq w)
+                        (encodes refl (Described this) m facts _ value new (still_has grows held)
+                          is_new)))
+                  (λ _ m n v _ found.
+                    subst (λ x. Has m x n × FitsWord x) (some-injective unit v found)
+                      (holds_unit c.declarations refl (Described this) m _, refl))
+                  (rw same placed) (rw same goes))
+  stores _ _ _ _ _ _ _ _ _ _ = no_action
+
+  swaps : (order : Ordering) (ty : Ty) (a b : Operand) (values : List Value)
+      → Operates (swap order ty) [ a, b ] values
+  unfolding update_code rmw_op
+  swaps order ty a b [ ptr pointer, value ] code built at next are =
+      pointing ty a pointer _ code _ built are.0 at next
+        λ own layout w p tail facts emitted pin addr public placed goes.
+          let sz = to_atomic_size w in
+          let (it, passed, eq) = bind_found (as_word this.prepared.context plan b) _ emitted in
+          let same = some-injective _ tail eq in
+          pick b it value _ passed are.1.0 λ inside held.
+            if_found (layout.encode 0 value) _ λ new is_new.
+              rw (facts.has_size, ← size_eq w)
+                (start exchange sz order pointer p (Args.swap it) (O.swap new) layout.decode
+                  layout.decode pin inside addr public (λ _ here. rw here refl)
+                  (λ m s th mem grows still valid shared here loaded.
+                    swap_effect this m s still.frame valid pointer shared sz here order new _ th mem
+                      (rw (loaded, size_eq w)
+                        (encodes refl (Described this) m facts _ value new (still_has grows held)
+                          is_new)))
+                  (λ old m n v spells. gives_old facts old m n v λ _. rw (size_eq w) at spells)
+                  (rw same placed) (rw same goes))
+  swaps _ _ _ _ _ _ _ _ _ _ = no_action
+
+  fits : (w : Width) (n : ℕ) → n < 256 ^ atomic_size_bytes (to_atomic_size w) → n < 2 ^ 64
+  fits w n bound =
+      let limit : n < 256 ^ byte_count w = rw (size_eq w) at bound in omega only (limit, below w)
+
+  adds : (order : Ordering) (ty : Ty) (a b : Operand) (values : List Value)
+      → Operates (fetch (add wrapping) order ty) [ a, b ] values
+  unfolding update_code rmw_op
+  adds order ty a b [ ptr pointer, value ] code built at next are =
+      pointing ty a pointer _ code _ built are.0 at next
+        λ own layout w p tail facts emitted pin addr public placed goes.
+          let sz = to_atomic_size w in
+          let (it, passed, eq) = bind_found (as_word this.prepared.context plan b) _ emitted in
+          let same = some-injective _ tail eq in
+          pick b it value _ passed are.1.0 λ inside held.
+            let change = λ (old : Bytes).
+              bind (bind (layout.decode old) λ v. fetched c (add wrapping) v value)
+                (layout.encode 0) in
+            let modify = λ (old : Bytes). or_uninit (change old) in
+            if_found (change λ _. byte 0 no_provenance) _ λ _ _.
+              rw (facts.has_size, ← size_eq w)
+                (start increment sz order pointer p (Args.add it) (AtomicOp.update modify)
+                  layout.decode layout.decode pin inside addr public (λ _ here. rw here refl)
+                  (λ m s th mem grows still valid shared here loaded.
+                    add_effect this m s still.frame valid pointer shared sz here order modify _ th
+                      mem
+                      λ old n small spells.
+                        rw (loaded, size_eq w)
+                          (spells_change (add wrapping) value (word it) m old n _ facts
+                            (still_has grows held) refl (fits w n small) (rw (size_eq w) at spells)
+                            _ refl))
+                  (λ old m n v spells. gives_old facts old m n v λ _. rw (size_eq w) at spells)
+                  (rw same placed) (rw same goes))
+  adds _ _ _ _ _ _ _ _ _ _ = no_action
+
+  exchanges : (order : Ordering) (ty : Ty) (a b d : Operand) (values : List Value)
+      → Operates (compare_exchange order ty) [ a, b, d ] values
+  unfolding exchange_code
+  exchanges order ty a b d [ ptr pointer, expected_value, replacement ] code built at next are =
+      pointing ty a pointer _ code _ built are.0 at next
+        λ own layout w p tail facts emitted pin addr public placed goes.
+          let sz = to_atomic_size w in
+          let (x, first, more) = bind_found (as_word this.prepared.context plan b) _ emitted in
+          let (y, second, eq) = bind_found (as_word this.prepared.context plan d) _ more in
+          let same = some-injective _ tail eq in
+          pick b x expected_value _ first are.1.0 λ xin expected_held.
+            pick d y replacement _ second are.1.1.0 λ yin replacement_held.
+              if_found
+                (bind (layout.encode 0 expected_value)
+                  (read_number c.declarations.target.endianness layout.size))
+                _
+                λ expected has_expected. if_found (layout.encode 0 replacement) _ λ new is_new.
+                  let (old, is_old, number) =
+                    bind_found (layout.encode 0 expected_value) _ has_expected in
+                  let match =
+                    spelled_number (Described this) h.memory (byte_count w) old (word x) expected
+                      (encodes refl (Described this) h.memory facts _ expected_value old
+                        expected_held is_old)
+                      (ap (λ size. read_digits size old) (sym facts.has_size) ∙ number) in
+                  rw (facts.has_size, ← size_eq w)
+                    (start compare sz order pointer p (Args.cas x y)
+                      (O.compare_exchange expected new) layout.decode layout.decode pin (xin, yin)
+                      addr public (λ _ here. rw here refl)
+                      (λ m s th mem grows still valid shared here loaded.
+                        cas_effect this m s still.frame valid pointer shared sz here order expected
+                          new _ th mem (rw (loaded.0, size_eq w) match)
+                          (rw (loaded.1, size_eq w)
+                            (encodes refl (Described this) m facts _ replacement new
+                              (still_has grows replacement_held) is_new)))
+                      (λ old m n v spells. gives_old facts old m n v λ _. rw (size_eq w) at spells)
+                      (rw same placed) (rw same goes))
+  exchanges _ _ _ _ _ _ _ _ _ _ _ = no_action
+
+  abbrev Compiled : Intrinsic → List Operand → Code → Type 0
+  Compiled name operands code =
+      intrinsic_code this.host.places this.prepared.context plan this.prepared.result name operands
+        home scope.top
+      ≡ some code
+
+  reading : (name : Intrinsic) (operands : List Operand) (code : Code)
+      → ((values : List Value) → Operates name operands values)
+      → Compiled name operands code
+      → AtArm64 this.host.setting.image code pc
+      → Continuation this scope (past code pc) rest goal
+      → Acts (bind (traverse (read c locals) operands) (intrinsic_action c name))
+  reading name operands code operates built placed next =
+      if_found (traverse (read c locals) operands) _
+        λ values found. operates values code built placed next (are_read _ operands values found)
+
+  dispatch : (name : Intrinsic) (operands : List Operand) (code : Code)
+      → supported_atomic name operands ≡ true
+      → Compiled name operands code
+      → AtArm64 this.host.setting.image code pc
+      → Continuation this scope (past code pc) rest goal
+      → At this goal scope.frames
+          (run_rvalue this.prepared.context.declarations.target
+              (intrinsic name operands)
+              (evaluate c locals (intrinsic name operands))
+            >>= caller_for this locals target rest)
+          h pc cpu
+  dispatch (atomic_load order ty) [ a ] code _ =
+      reading (atomic_load order ty) [ a ] code (loads order ty a)
+  dispatch (atomic_store order ty) [ a, b ] code _ =
+      reading (atomic_store order ty) [ a, b ] code (stores order ty a b)
+  dispatch (swap order ty) [ a, b ] code _ =
+      reading (swap order ty) [ a, b ] code (swaps order ty a b)
+  dispatch (compare_exchange order ty) [ a, b, d ] code _ =
+      reading (compare_exchange order ty) [ a, b, d ] code (exchanges order ty a b d)
+  dispatch (fetch (add wrapping) order ty) [ a, b ] code _ =
+      reading (fetch (add wrapping) order ty) [ a, b ] code (adds order ty a b)
+  dispatch _ _ _ never = absurd (cc only never)
+
+  pub run : (name : Intrinsic) (operands : List Operand) (code : Code)
+      → supported_atomic name operands ≡ true
+      → Compiled name operands code
+      → AtArm64 this.host.setting.image code pc
+      → Continuation this scope (past code pc) rest goal
+      → At this goal scope.frames
+          (run_statement this.prepared.context
+              (local_types this.prepared.f)
+              (assign target (intrinsic name operands))
+              locals
+            >>= rest)
+          h pc cpu
+  run name operands code allowed built placed next =
+      let rv = intrinsic name operands in
+      let context = this.prepared.context in
+      rw (← evaluate_as_x86 context (on_arm64 this) locals rv,
+          bind_assoc (run_rvalue context.declarations.target rv (evaluate c locals rv))
+            (finish_with context (local_types this.prepared.f) locals target) rest)
+        (dispatch name operands code allowed built placed next)
+
+mod _ {image_base : ℕ} (this : Activation image_base) where
+  pub atomic_runs :
+      (scope : Scope this) (target : Local) (name : Intrinsic) (operands : List Operand)
+      (exits : List ℕ) (position : ℕ) (rest : Flow → Computation) (goal : GoalArm64 this)
+      (locals : Locals) (pc : ℕ) (h : Heap) (cpu : Cpu Registers)
+      → supported_atomic name operands ≡ true
+      → let statement = assign target (intrinsic name operands) in
+        let code =
+          compile_statement this.host.places this.prepared.context this.prepared.plan
+            this.prepared.result statement scope.top exits position in
+        simple this.prepared.context this.prepared.plan this.host.places statement ≡ none
+        → AtArm64 this.host.setting.image code pc
+        → Ready this scope locals h.memory cpu
+        → Continuation this scope (past code pc) rest goal
+        → At this goal scope.frames
+            (run_statement this.prepared.context (local_types this.prepared.f) statement locals
+              >>= rest)
+            h pc cpu
+  unfolding compile_statement simply
+  atomic_runs scope target name operands exits position rest goal locals pc h cpu runtime missing
+        placed ready next =
+      let home = this.prepared.plan.home target in
+      let emit = λ (to : Home).
+        intrinsic_code this.host.places this.prepared.context this.prepared.plan
+          this.prepared.result name operands to scope.top in
+      let (code, chosen, code_at) = valid_code (bind home emit) (rw missing at placed) in
+      let (to, listed, compiled) = bind_found home emit chosen in
+      run this scope target to listed locals rest goal h pc cpu ready name operands code runtime
+        compiled code_at (rw (missing, chosen) at next)

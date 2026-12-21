@@ -1,0 +1,27 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Main-thread Darwin bootstrap heap. Each live allocation owns a mapping.
+//! mapping.rt is the same module used by the shared allocator.
+#![targets("aarch64-macos")]
+
+mod mapping;
+use core::operations::addr;
+
+/// Fresh, zero-filled memory. Refuse empty requests and unsupported alignments.
+pub fn allocate(size: usize, align: usize) -> *mut u8 {
+    if size == 0 || align == 0 || align > 16384 || (align & (align - 1)) != 0 {
+        return 0 as *mut u8;
+    }
+    let p = mapping::fresh(size);
+    if (unsafe { addr(p) } & (align - 1)) != 0 {
+        unsafe { mapping::release(p, size); }
+        return 0 as *mut u8;
+    }
+    p
+}
+
+/// The pointer must be live, returned by allocate with this size and
+/// alignment, and no longer used after this call.
+pub unsafe fn deallocate(start: *mut u8, size: usize, _align: usize) {
+    unsafe { mapping::release(start, size); }
+}

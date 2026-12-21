@@ -1,0 +1,17 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#[system_call = "open"]
+pub unsafe fn open(path: *const u8, flags: i32, mode: u32) -> isize;
+
+#[system_call = "read"]
+pub unsafe fn read(fd: i32, buffer: *mut u8, count: usize) -> isize;
+
+#[system_call = "write"]
+pub unsafe fn write(fd: i32, buffer: *const u8, count: usize) -> isize;
+
+#[system_call = "close"]
+pub unsafe fn close(fd: i32) -> isize;
+
+pub unsafe fn open_read(path: *const u8) -> isize {
+    unsafe { open(path, 0x0100_0000, 0) }
+}

@@ -1,0 +1,411 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Relate the synchronized MIR bytes to the little-endian LSE access.
+from Rattle.assembler.specs.Lemmas.Bytes use load-lt
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌
+from Rattle.assembler.specs.Lemmas.Bytes use stored_writes
+from Rattle.assembler.specs.Machine use load, stored
+from Rattle.x64_refinement.specs.Convention use word_bytes
+from Rattle.x64_refinement.specs.Lemmas.Values use
+    bytes_of_low_part, word_bytes-load, word_bytes-stored
+from RattleArm64.Step use Registers, read_sp
+from RattleArm64.Syntax use AtomicSize, a1, a2, a4, a8, atomic_size_bits, atomic_size_bytes
+from RattleArm64.Words use read_le, trunc, write_le
+from RattleDenotation.Expressions use Locals
+from RattleDenotation.Operations use
+    AtomicOp, atomic, atomic_load, atomic_store, compare_exchange, on_world, swap
+from RattleFunction.Agreement use Encodes, IsWellFormed, has_byte, is_private
+from RattleFunction.Operations use IsShared, at_builtin, perform_atomic, resumed
+from RattleFunction.Processor use Cpu
+from RattleFunction.Proofs.Blocks use by_test
+from RattleFunction.Proofs.Frame use Grows, stays_encoded
+from RattleFunction.Proofs.Moves use frame_after_store, from_done, loaded_from, store_keeps_private
+from RattleLanguage.Bytes use Bytes, in_range, range, read_number
+from RattleLanguage.Options use any, is_some
+from RattleLanguage.Syntax use Ordering
+from RattleLanguage.Target use little_endian
+from RattleLanguage.Value use Pointer
+from RattleMachine.Thread use Computation, Thread
+from RattleMemory.Memory use Memory, load_bytes, store_bytes
+from RattleMemory.Result use Result, done, require, ◌>>=◌
+from RattleMiniArm64.A64 use r_acc, r_sec
+from RattleMiniArm64Proof.Atomics use Operation, acquire, compare, exchange, increment, result
+from RattleMiniArm64Proof.Invariant use Activation, Described, IsFrame, Scope, is_unreachable
+from RattleMiniArm64Proof.Simple use refreshed
+from RattleMiniArm64Proof.Step use read_le_eq_load, write_le_eq_stored
+from RattleMiniProof.Control.Atomics.Spelling use Spells, some_found, spelled_number
+from native.Bool use eqb
+from native.Nat use mod-eq_of_lt
+from std.Bool use Bool, false, true
+from std.Logic use inr
+from std.Option use some
+from std.Path use ap, fun_ext, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+bind_done : {A B : Type 0} (first : Result A) (next : A → Result B) {b : B}
+    → (first >>= next) ≡ done b
+    → (a : A) × (first ≡ done a) × (next a ≡ done b)
+bind_done (done a) _ gives = (a, refl, gives)
+bind_done _ _ gives = absurd (cc only gives)
+
+was_required : (holds : Bool) {it : Unit {0}} → require holds ≡ done it → holds ≡ true
+was_required true _ = refl
+was_required false gives = absurd (cc only gives)
+
+mod _ {image_base : ℕ} (this : Activation image_base) {scope : Scope this} {locals : Locals}
+    {shared : Memory} {bytes : ℕ → ℕ} (frame : IsFrame this scope locals shared bytes)
+    (well_formed : IsWellFormed this.host.setting shared bytes) (pointer : Pointer)
+    (is_shared : IsShared shared pointer) (size : ℕ) where
+  pub old_bytes : (old : Bytes)
+      → load_bytes shared pointer size size ≡ done old
+      → (pointer.address % size ≡ 0)
+        × Spells (Encodes (Described this) shared) size old (read_le size bytes pointer.address)
+  old_bytes old loaded =
+      let (_, is_aligned, _) = bind_done (require (eqb (pointer.address % size) 0)) _ loaded in
+      let found = loaded_from shared pointer size size old is_shared loaded in
+      rw (read_le_eq_load _ _ _) (grind_qf only (was_required _ is_aligned),
+        λ i inside.
+          let (id, part, _, has_part, covers, is_byte) = found i inside in
+          let is_small : bytes (pointer.address + i) % 256 ≡ bytes (pointer.address + i) =
+            omega only (well_formed.has_bytes (pointer.address + i)) in
+          subst
+            (λ it.
+              Encodes (Described this) shared it (word_bytes (load size pointer.address bytes) i))
+            is_byte
+            (subst⁻¹ (Encodes (Described this) shared (part.contents (pointer.address + i)))
+              (word_bytes-load size pointer.address i bytes inside ∙ is_small)
+              (frame.is_laid_out.in_frame.agree id part (pointer.address + i) has_part covers)))
+
+  pub after_update : (new : Bytes) (word : ℕ) (memory : Memory)
+      → 0 < size
+      → store_bytes shared pointer size size new ≡ done memory
+      → Spells (Encodes (Described this) shared) size new word
+      → Grows this.host.setting shared memory
+        × IsFrame this scope locals memory (write_le size word pointer.address bytes)
+  after_update new word memory positive stores spells =
+      let changed = stored size pointer.address word bytes in
+      let elsewhere : (a : ℕ)
+          → in_range (range pointer.address size) a ≡ false
+          → changed a ≡ bytes a =
+        λ a outside.
+          (stored_writes size pointer.address word bytes).keeps a (grind_qf only outside) in
+      let (in_frame, grows, covers) =
+        frame_after_store frame.is_laid_out.in_frame well_formed pointer size size new memory
+          changed is_shared positive stores
+          (λ a inside.
+            let place : (a - pointer.address < size)
+                × (a ≡ pointer.address + (a - pointer.address)) =
+              grind_qf only inside in
+            subst⁻¹ (Encodes (Described this) shared (new (a - pointer.address)))
+              (ap changed place.1 ∙ word_bytes-stored size pointer.address word _ bytes place.0)
+              (spells _ place.0))
+          elsewhere in
+      let same_private =
+        store_keeps_private this.host.setting shared pointer size size new memory positive stores in
+      rw (write_le_eq_stored _ _ _ _) (grows,
+        refreshed this frame grows in_frame λ a own.
+          by_test (in_range (range pointer.address size) a)
+            (λ inside.
+              let place : (a - pointer.address < size)
+                  × (a ≡ pointer.address + (a - pointer.address)) =
+                grind_qf only inside in
+              let covered = ap (λ it. any (has_byte it) memory) place.1 ∙ covers _ place.0 in
+              let hidden =
+                same_private a
+                ∙ is_unreachable this {scope = scope} frame.is_laid_out.in_frame well_formed a
+                    (inr own) in
+              absurd (grind_qf only (covered, hidden)))
+            (elsewhere a))
+
+abbrev narrowed : AtomicSize → ℕ → ℕ
+narrowed sz n = trunc (atomic_size_bits sz) (trunc (atomic_size_bits sz) (trunc 64 n))
+
+narrow_bytes : (sz : AtomicSize) (n i : ℕ)
+    → i < atomic_size_bytes sz
+    → word_bytes (narrowed sz n) i ≡ word_bytes n i
+narrow_bytes a1 n i hi = bytes_of_low_part 1 (narrowed a1 n) n (omega only) i hi
+narrow_bytes a2 n i hi = bytes_of_low_part 2 (narrowed a2 n) n (omega only) i hi
+narrow_bytes a4 n i hi = bytes_of_low_part 4 (narrowed a4 n) n (omega only) i hi
+narrow_bytes a8 n i hi = bytes_of_low_part 8 (narrowed a8 n) n (omega only) i hi
+
+positive_size : (sz : AtomicSize) → 0 < atomic_size_bytes sz
+positive_size a1 = omega
+positive_size a2 = omega
+positive_size a4 = omega
+positive_size a8 = omega
+
+-- Preserve private addresses for the synchronization following an atomic step.
+abbrev pub Observed :
+    {image_base : ℕ} (this : Activation image_base) (scope : Scope this) (locals : Locals)
+    (shared : Memory) (cpu : Cpu Registers) (sz : AtomicSize) (op : Operation)
+    (next : Bytes → Computation) (thread : Thread) (memory : Memory)
+    → Type 0
+Observed this scope locals shared cpu sz op next thread memory =
+    (read_sp cpu.registers r_sec % atomic_size_bytes sz ≡ 0)
+    × IsFrame this scope locals memory (result cpu sz op).bytes
+    × ((a : ℕ) → is_private this.host.setting memory a ≡ is_private this.host.setting shared a)
+    × (old : Bytes) × (thread ≡ resumed (next old) this.site.callers)
+    × Spells (Encodes (Described this) memory) (atomic_size_bytes sz) old
+        ((result cpu sz op).registers.x r_acc)
+
+-- Even a failed comparison returns the old word. Narrow loads are
+-- zero-extended into x0 and cannot lose any part of the encoded value.
+pub returns_old : (cpu : Cpu Registers) (op : Operation) (sz : AtomicSize)
+    → (result cpu sz op).registers.x r_acc
+      ≡ read_le (atomic_size_bytes sz) cpu.bytes (read_sp cpu.registers r_sec)
+returns_old cpu op a1 =
+    rw (read_le_eq_load 1 (read_sp cpu.registers r_sec) cpu.bytes)
+      (omega only (load-lt 1 (read_sp cpu.registers r_sec) cpu.bytes))
+returns_old cpu op a2 =
+    rw (read_le_eq_load 2 (read_sp cpu.registers r_sec) cpu.bytes)
+      (omega only (load-lt 2 (read_sp cpu.registers r_sec) cpu.bytes))
+returns_old cpu op a4 =
+    rw (read_le_eq_load 4 (read_sp cpu.registers r_sec) cpu.bytes)
+      (omega only (load-lt 4 (read_sp cpu.registers r_sec) cpu.bytes))
+returns_old cpu op a8 =
+    rw (read_le_eq_load 8 (read_sp cpu.registers r_sec) cpu.bytes)
+      (omega only (load-lt 8 (read_sp cpu.registers r_sec) cpu.bytes))
+
+mod _ {image_base : ℕ} (this : Activation image_base) {scope : Scope this} {locals : Locals}
+    (shared : Memory) (cpu : Cpu Registers) (frame : IsFrame this scope locals shared cpu.bytes)
+    (wf : IsWellFormed this.host.setting shared cpu.bytes) (pointer : Pointer)
+    (public : IsShared shared pointer) (sz : AtomicSize)
+    (addr : read_sp cpu.registers r_sec ≡ pointer.address) where
+  abbrev count : ℕ
+  count = atomic_size_bytes sz
+
+  pub load_effect :
+      (order : Ordering) (next : Bytes → Computation) (thread : Thread) (memory : Memory)
+      → perform_atomic
+          (at_builtin (on_world (atomic order atomic_load pointer count)) next this.site.callers)
+          shared
+        ≡ done (thread, memory)
+      → Observed this scope locals shared cpu sz acquire next thread memory
+  load_effect order next thread memory performed =
+      let (old, loaded, ends) = bind_done (load_bytes shared pointer count count) _ performed in
+      let (aligned, spells) = old_bytes this frame wf pointer public count old loaded in
+      let same : (resumed (next old) this.site.callers, shared) ≡ (thread, memory) =
+        from_done _ _ ends in
+      let mem = ap (λ (p : Thread × Memory). p.1) same in
+      (rw addr aligned, rw (← mem) frame, λ a. rw (← mem) refl, old,
+        sym (ap (λ (p : Thread × Memory). p.0) same),
+        rw (returns_old cpu acquire sz, addr, ← mem) spells)
+
+  -- Store and swap use the same LSE instruction. For a store the
+  -- continuation ignores the old word and returns unit.
+  abbrev Encoded : Bytes → Type 0
+  Encoded new = Spells (Encodes (Described this) shared) count new (cpu.registers.x r_acc)
+
+  abbrev Changed : (Bytes → Computation) → Thread → Memory → Type 0
+  Changed = Observed this scope locals shared cpu sz exchange
+
+  exchange_bytes : (new : Bytes) (next : Bytes → Computation) (thread : Thread) (memory : Memory)
+      → Encoded new
+      → (load_bytes shared pointer count count >>= λ old.
+          store_bytes shared pointer count count new >>= λ after.
+          let pair : Thread × Memory = (resumed (next old) this.site.callers, after) in done pair)
+        ≡ done (thread, memory)
+      → Changed next thread memory
+  exchange_bytes new next thread memory encoded performed =
+      let (old, loaded, writes) = bind_done (load_bytes shared pointer count count) _ performed in
+      let (after, stored_new, ends) =
+        bind_done (store_bytes shared pointer count count new) _ writes in
+      let (aligned, spells) = old_bytes this frame wf pointer public count old loaded in
+      let word = cpu.registers.x r_acc in
+      let (grows, updated) =
+        after_update this frame wf pointer public count new (narrowed sz word) after
+          (positive_size sz) stored_new λ i hi. rw (narrow_bytes sz word i hi) (encoded i hi) in
+      subst (λ (p : Thread × Memory). Changed next p.0 p.1) (from_done _ _ ends) (rw addr aligned,
+          rw addr updated,
+          store_keeps_private this.host.setting shared pointer count count new after
+            (positive_size sz) stored_new,
+          old, refl,
+          λ i hi.
+            rw (returns_old cpu exchange sz, addr)
+              (stays_encoded (Described this) grows _ _ (spells i hi)))
+
+  pub swap_effect :
+      (order : Ordering) (new : Bytes) (next : Bytes → Computation) (thread : Thread)
+      (memory : Memory)
+      → Encoded new
+      → perform_atomic
+          (at_builtin (on_world (atomic order (swap new) pointer count)) next this.site.callers)
+          shared
+        ≡ done (thread, memory)
+      → Changed next thread memory
+  swap_effect _ new next thread memory encoded performed =
+      exchange_bytes new next thread memory encoded performed
+
+  pub store_effect :
+      (order : Ordering) (new : Bytes) (next : Unit {0} → Computation) (thread : Thread)
+      (memory : Memory)
+      → Encoded new
+      → perform_atomic
+          (at_builtin
+            (on_world (atomic order (atomic_store new) pointer count))
+            next this.site.callers)
+          shared
+        ≡ done (thread, memory)
+      → Changed (λ _. next tt) thread memory
+  store_effect _ new next thread memory encoded performed =
+      exchange_bytes new (λ _. next tt) thread memory encoded performed
+
+-- A failed CAS still stores the old bytes in MIR. Its hardware counterpart
+-- does not write. Reading and writing back the very same word is the identity.
+write_old : (count address : ℕ) (bytes : ℕ → ℕ)
+    → ((a : ℕ) → bytes a < 256)
+    → write_le count (read_le count bytes address) address bytes ≡ bytes
+write_old count address bytes valid =
+    rw (read_le_eq_load _ _ _, write_le_eq_stored _ _ _ _)
+      (fun_ext λ a.
+        by_test (in_range (range address count) a)
+          (λ inside.
+            let i = a - address in
+            let small : i < count = grind_qf only inside in
+            let here : a ≡ address + i = grind_qf only inside in
+            let n = load count address bytes in
+            ap (stored count address n bytes) here
+            ∙ word_bytes-stored count address n i bytes small
+            ∙ word_bytes-load count address i bytes small
+            ∙ (omega only (valid (address + i)))
+            ∙ sym (ap bytes here))
+          λ outside.
+            (stored_writes count address (load count address bytes) bytes).keeps a
+              (grind_qf only outside))
+
+abbrev low : AtomicSize → ℕ → ℕ
+low sz n = trunc (atomic_size_bits sz) (trunc 64 n)
+
+low_eq : (sz : AtomicSize) (n : ℕ) → low sz n ≡ n % 256 ^ atomic_size_bytes sz
+low_eq a1 n = omega
+low_eq a2 n = omega
+low_eq a4 n = omega
+low_eq a8 n = omega
+
+low_bytes : (sz : AtomicSize) (n i : ℕ)
+    → i < atomic_size_bytes sz
+    → word_bytes (low sz n) i ≡ word_bytes n i
+low_bytes a1 n i hi = bytes_of_low_part 1 (low a1 n) n (omega only) i hi
+low_bytes a2 n i hi = bytes_of_low_part 2 (low a2 n) n (omega only) i hi
+low_bytes a4 n i hi = bytes_of_low_part 4 (low a4 n) n (omega only) i hi
+low_bytes a8 n i hi = bytes_of_low_part 8 (low a8 n) n (omega only) i hi
+
+sum_bytes : (sz : AtomicSize) (old v i : ℕ)
+    → i < atomic_size_bytes sz
+    → word_bytes (trunc (atomic_size_bits sz) (old + low sz v)) i ≡ word_bytes (old + v) i
+sum_bytes a1 old v i hi =
+    bytes_of_low_part 1 (trunc (atomic_size_bits a1) (old + low a1 v)) (old + v) (omega only) i hi
+sum_bytes a2 old v i hi =
+    bytes_of_low_part 2 (trunc (atomic_size_bits a2) (old + low a2 v)) (old + v) (omega only) i hi
+sum_bytes a4 old v i hi =
+    bytes_of_low_part 4 (trunc (atomic_size_bits a4) (old + low a4 v)) (old + v) (omega only) i hi
+sum_bytes a8 old v i hi =
+    bytes_of_low_part 8 (trunc (atomic_size_bits a8) (old + low a8 v)) (old + v) (omega only) i hi
+
+mod _ {image_base : ℕ} (this : Activation image_base) {scope : Scope this} {locals : Locals}
+    (shared : Memory) (cpu : Cpu Registers) (frame : IsFrame this scope locals shared cpu.bytes)
+    (wf : IsWellFormed this.host.setting shared cpu.bytes) (pointer : Pointer)
+    (public : IsShared shared pointer) (sz : AtomicSize)
+    (addr : read_sp cpu.registers r_sec ≡ pointer.address) where
+  abbrev width : ℕ
+  width = atomic_size_bytes sz
+
+  abbrev prior : ℕ
+  prior = read_le width cpu.bytes pointer.address
+
+  abbrev Represents : Bytes → ℕ → Type 0
+  Represents = Spells (Encodes (Described this) shared) width
+
+  abbrev pub Updated : Operation → (Bytes → Computation) → Thread → Memory → Type 0
+  Updated = Observed this scope locals shared cpu sz
+
+  finish_update :
+      (op : Operation) (next : Bytes → Computation) (thread : Thread) (memory : Memory)
+      (old new : Bytes) (word : ℕ)
+      → load_bytes shared pointer width width ≡ done old
+      → Represents new word
+      → (result cpu sz op).bytes ≡ write_le width word pointer.address cpu.bytes
+      → (store_bytes shared pointer width width new >>= λ after.
+          let pair : Thread × Memory = (resumed (next old) this.site.callers, after) in done pair)
+        ≡ done (thread, memory)
+      → Updated op next thread memory
+  finish_update op next thread memory old new word loaded encoded same writes =
+      let (after, stored_new, ends) =
+        bind_done (store_bytes shared pointer width width new) _ writes in
+      let (aligned, spells) = old_bytes this frame wf pointer public width old loaded in
+      let (grows, updated) =
+        after_update this frame wf pointer public width new word after (positive_size sz) stored_new
+          encoded in
+      subst (λ (p : Thread × Memory). Updated op next p.0 p.1) (from_done _ _ ends)
+        (rw addr aligned, rw same updated,
+          store_keeps_private this.host.setting shared pointer width width new after
+            (positive_size sz) stored_new,
+          old, refl,
+          λ i hi.
+            rw (returns_old cpu op sz, addr)
+              (stays_encoded (Described this) grows _ _ (spells i hi)))
+
+  pub add_effect :
+      (order : Ordering) (change : Bytes → Bytes) (next : Bytes → Computation) (thread : Thread)
+      (memory : Memory)
+      → ((old : Bytes) (n : ℕ)
+          → n < 256 ^ width
+          → Represents old n
+          → Represents (change old) (n + cpu.registers.x r_acc))
+      → perform_atomic
+          (at_builtin
+            (on_world (atomic order (AtomicOp.update change) pointer width))
+            next this.site.callers)
+          shared
+        ≡ done (thread, memory)
+      → Updated increment next thread memory
+  add_effect order change next thread memory adds performed =
+      let (old, loaded, checks) = bind_done (load_bytes shared pointer width width) _ performed in
+      let (_, spells) = old_bytes this frame wf pointer public width old loaded in
+      let (_, _, writes) =
+        bind_done (require (is_some (read_number little_endian width old))) _ checks in
+      let small : prior < 256 ^ width =
+        rw (read_le_eq_load _ _ _) (load-lt width pointer.address cpu.bytes) in
+      let encoded = adds old prior small spells in
+      let v = cpu.registers.x r_acc in
+      finish_update increment next thread memory old (change old)
+        (trunc (atomic_size_bits sz) (prior + low sz v)) loaded
+        (λ i hi. rw (sum_bytes sz prior v i hi) (encoded i hi)) (rw addr refl) writes
+
+  pub cas_effect :
+      (order : Ordering) (expected : ℕ) (new : Bytes) (next : Bytes → Computation) (thread : Thread)
+      (memory : Memory)
+      → cpu.registers.x r_acc % 256 ^ width ≡ expected
+      → Represents new (cpu.registers.x 2)
+      → perform_atomic
+          (at_builtin
+            (on_world (atomic order (compare_exchange expected new) pointer width))
+            next this.site.callers)
+          shared
+        ≡ done (thread, memory)
+      → Updated compare next thread memory
+  cas_effect order expected new next thread memory expected_ok replacement performed =
+      let (old, loaded, checks) = bind_done (load_bytes shared pointer width width) _ performed in
+      let (_, spells) = old_bytes this frame wf pointer public width old loaded in
+      let number = read_number little_endian width old in
+      let (_, required, writes) = bind_done (require (is_some number)) _ checks in
+      let (n, found) = some_found number (was_required _ required) in
+      let reduced : prior % 256 ^ width ≡ prior =
+        rw (read_le_eq_load _ _ _) (mod-eq_of_lt (load-lt width pointer.address cpu.bytes)) in
+      let read : number ≡ some prior =
+        found
+        ∙ ap some (
+            sym (spelled_number (Described this) shared width old prior n spells found)
+            ∙ reduced) in
+      let expected_word = low_eq sz (cpu.registers.x r_acc) ∙ expected_ok in
+      let v = cpu.registers.x 2 in
+      by_test (eqb prior expected)
+        (λ yes.
+          finish_update compare next thread memory old new (low sz v) loaded
+            (λ i hi. rw (low_bytes sz v i hi) (replacement i hi))
+            (rw (addr, expected_word, yes) refl) (rw (read, yes) at writes))
+        λ no.
+          finish_update compare next thread memory old old prior loaded spells
+            (rw (addr, expected_word, no)
+              (sym (write_old width pointer.address cpu.bytes wf.has_bytes)))
+            (rw (read, no) at writes)

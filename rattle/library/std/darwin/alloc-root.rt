@@ -1,0 +1,20 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Darwin host library with the regular heap, allocator and collections.
+#![targets("aarch64-macos")]
+
+pub mod alloc;
+pub mod fs;
+mod host;
+pub mod io;
+
+pub use ::alloc::{boxed, global_allocator, vec};
+pub use core::{array, cell, clone, cmp, convert, default, iter, marker, mem, ops, option, ptr, result, slice, str};
+
+pub mod prelude {
+    pub use crate::boxed::Box;
+    pub use crate::vec::Vec;
+}
+
+const INTERRUPTED: isize = -4;
+const IO_ERROR: isize = -5;

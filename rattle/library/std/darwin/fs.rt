@@ -1,0 +1,72 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! File operations for Darwin programs using the global allocator.
+
+use super::{host, io, INTERRUPTED, IO_ERROR};
+use crate::vec::Vec;
+mod stream;
+pub use stream::copy_to;
+
+/// Read a file into an owned buffer. Errors are negative Darwin errno values.
+/// Reject embedded NULs so the kernel never opens a truncated path.
+pub fn read(path: &str) -> Result<Vec<u8>, isize> {
+    let name = match path_bytes(path) {
+        Ok(name) => name,
+        Err(error) => return Err(error),
+    };
+    let fd = unsafe { stream::open_read(name.as_slice().as_ptr()) };
+    if fd < 0 { return Err(fd); }
+    let result = read_all(fd as i32);
+    let closed = unsafe { host::close(fd as i32) };
+    match result {
+        Err(error) => Err(error),
+        Ok(data) => if closed < 0 { Err(closed) } else { Ok(data) },
+    }
+}
+
+fn read_all(fd: i32) -> Result<Vec<u8>, isize> {
+    let mut data = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let count = unsafe { io::read(fd, &raw mut chunk[0], 4096) };
+        if count < 0 { return Err(count); }
+        if count == 0 { return Ok(data); }
+        let mut i = 0usize;
+        while i < count as usize {
+            data.push(chunk[i]);
+            i += 1;
+        }
+    }
+}
+
+fn path_bytes(path: &str) -> Result<Vec<u8>, isize> {
+    let bytes = path.as_bytes();
+    let mut name = Vec::with_capacity(bytes.len() + 1);
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == 0 { return Err(-22); }
+        name.push(bytes[i]);
+        i += 1;
+    }
+    name.push(0u8);
+    Ok(name)
+}
+
+/// Create or truncate a file. Return the first write or close error.
+pub fn write(path: &str, bytes: &[u8]) -> Result<(), isize> {
+    let name = match path_bytes(path) {
+        Ok(name) => name,
+        Err(error) => return Err(error),
+    };
+    // Darwin O_CLOEXEC | O_CREAT | O_TRUNC | O_WRONLY, mode 0666 before umask.
+    let mut fd = INTERRUPTED;
+    while fd == INTERRUPTED {
+        fd = unsafe { host::open(name.as_slice().as_ptr(), 0x0100_0601, 438) };
+    }
+    if fd < 0 { return Err(fd); }
+    let status = unsafe { io::write_all(fd as i32, bytes.as_ptr(), bytes.len()) };
+    let closed = unsafe { host::close(fd as i32) };
+    if status < 0 { return Err(status); }
+    if closed < 0 { return Err(closed); }
+    Ok(())
+}

@@ -68,7 +68,7 @@ generate_sources() {
     cat compiler/backend/abi/tables/listings/line.rt
     antt nf --whole --no-cache compiler/backend/abi/tables/assembly/src/Print.antt text | tr -d '"'
   } > build/compiler/backend/abi/tables/listings/src/lib.rt
-  hash_logic | compiler/proving/logic-hashes/quote.sh > build/compiler/proving/logic-hashes/src/lib.rt
+  hash_logic "$@" | compiler/proving/logic-hashes/quote.sh > build/compiler/proving/logic-hashes/src/lib.rt
   hash_compiler | compiler/cli/source-hash/quote.sh > build/compiler/cli/source-hash/src/lib.rt
 }
 
@@ -117,24 +117,36 @@ write_call_table() {
 
 # Lists the libraries of //bazel:stated_logic with their hashes. It fails if it finds none.
 hash_logic() {
-  rm -rf build/call-table
-  write_call_table build/call-table/src
+  local table=build/call-table
+  if [[ $# == 0 ]]; then
+    rm -rf build/call-table
+  else
+    # Apple builds may share build/call-table with a running Stage 0.
+    table=$1/call-table
+  fi
+  write_call_table "$table/src"
 
   sed -En '/name = "(compiler|stated)_logic"/,/^\)/ s|.*"//(.*)": "(.*)",|\1 \2|p' bazel/BUILD.bazel | grep . |
     sed 's|^antt:std|antt/lib|; s|^antt:native|antt/lib/native|; s|^antt:reals|antt/lib/reals|; s|^antt:|antt/port/|' |
-    sed 's|^logic/linux/table|build/call-table|' |
+    sed "s|^logic/linux/table|$table|" |
     while read -r folder library; do
       files=$(find -L "$folder/src" -name '*.antt' -printf '%P\n' | sort)
       bash bazel/hash_library.sh "$library" "$folder/src" $files
     done
 }
 
-# compile_with_antt OUTPUT. Each job takes up to 4 GiB.
-compile_with_antt() {
-  local crate dependency fit
+# Shared by the Linux bootstrap and the Apple Silicon host build.
+stage1_manifest() {
+  local crate dependency
   for crate in $(crates compiler/cli/bootstrap); do
     echo "$(name "$crate") $PWD/$(root "$crate")" $(for dependency in $(dependencies "$crate"); do name "$dependency"; done)
-  done > "$1.crates"
+  done
+}
+
+# compile_with_antt OUTPUT. Each job takes up to 4 GiB.
+compile_with_antt() {
+  local fit
+  stage1_manifest > "$1.crates"
 
   fit=$(awk '/^MemAvailable/ { print ($2 < 4.3e6 ? 1 : int($2 / 4.3e6)) }' /proc/meminfo)
   JOBS=${JOBS:-$((fit < $(nproc) ? fit : $(nproc)))} WORK=$PWD/$1.work SKIPPED=$PWD/bootstrap/skipped UNCOMPILED=$PWD/bootstrap/uncompiled \

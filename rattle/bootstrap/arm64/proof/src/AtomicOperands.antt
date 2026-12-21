@@ -1,0 +1,209 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Atomic operand setup runs under ordinary frame rights. The continuation
+-- starts at the atomic instruction with the same MIR state and stack bytes.
+from RattleMiniArm64Proof.Atomics use
+    Matches, access_runs, opcode, Operation, acquire, exchange, increment, compare
+from Prim.Native.Nat use ℕ, ◌<◌
+from RattleArm64.Processor use arm64
+from RattleArm64.Step use Registers
+from RattleArm64.Syntax use AtomicSize
+from RattleDenotation.Denotation use Flow
+from RattleDenotation.Expressions use Locals
+from RattleFunction.Processor use Access, Cpu
+from RattleFunction.Simulation use Reaches, State
+from RattleLanguage.Syntax use Local
+from RattleMachine.Thread use Computation
+from RattleMini.Code use Code, ◌++◌
+from RattleMini.Frames use Home
+from RattleMini.Statements.Calls use Passed
+from RattleMiniArm64.A64 use r_acc, r_sec
+from RattleMiniArm64.Code use emit
+from RattleMiniArm64.Statements.Calls use keep_result, put
+from RattleMiniArm64Proof.Host use mini_abi
+from RattleMiniArm64Proof.Invariant use
+    Activation, GoalArm64, Ready, Scope, frame_pointer, has_registers_kept
+from RattleMiniArm64Proof.Passing use InRegister, put_aligned, put_runs
+from RattleMiniArm64Proof.Placed use AtArm64, split_arm64
+from RattleMiniArm64Proof.Step use SameMeta, same_meta_trans
+from RattleMiniArm64Proof.WordResult use Continuation
+from RattleMiniProof.Control.Passing use InPlan, passed_word
+from RattleMiniProof.Machine.Placed use past, past-join
+from std.Bool use true
+from std.Option use some
+from std.Path use ap, sym, ◌∙◌, ◌≡◌
+
+mod _ {image_base : ℕ} (this : Activation image_base) where
+  abbrev machine : RattleFunction.Processor.Processor
+  machine = arm64 (mini_abi image_base this.host.places)
+
+  abbrev word : Cpu Registers → Passed → ℕ
+  word cpu = passed_word (frame_pointer this) cpu.bytes
+
+  mod _ {scope : Scope this} {locals : Locals} {goal : GoalArm64 this} where
+    pub prepare : (r : ℕ) (it : Passed) (tail : Code) (pc : ℕ) (cur : State machine)
+        → r < 19
+        → InPlan this.prepared.plan it
+        → Ready this scope locals cur.memory cur.cpu
+        → AtArm64 this.host.setting.image (put r it ++ tail) pc
+        → cur.cpu.registers.pc ≡ pc
+        → ((later : State machine)
+            → SameMeta cur later
+            → Ready this scope locals later.memory later.cpu
+            → InRegister r (word cur.cpu it) cur.cpu later.cpu
+            → AtArm64 this.host.setting.image tail (past (put r it) pc)
+            → later.cpu.registers.pc ≡ past (put r it) pc
+            → Reaches machine this.host.setting goal later)
+        → Reaches machine this.host.setting goal cur
+    prepare r it tail pc cur low within ready code at next =
+        let (head, rest) = split_arm64 _ _ (put_aligned r it) code in
+        put_runs this r it pc cur low within ready.frame.is_laid_out ready.registers head at
+          λ later meta loc loaded.
+            let now : Ready this scope locals later.memory later.cpu = record {
+              registers = has_registers_kept this ready.registers loaded.kept;
+              frame = rw (meta.memory, loaded.bytes) ready.frame;
+            } in
+            next later meta now loaded rest loc
+
+    -- Swap, store, add and the first two operands of compare-exchange.
+    pub prepare_pair : (p v : Passed) (tail : Code) (pc : ℕ) (cur : State machine)
+        → InPlan this.prepared.plan p
+        → InPlan this.prepared.plan v
+        → Ready this scope locals cur.memory cur.cpu
+        → AtArm64 this.host.setting.image (put r_sec p ++ put r_acc v ++ tail) pc
+        → cur.cpu.registers.pc ≡ pc
+        → ((later : State machine)
+            → SameMeta cur later
+            → Ready this scope locals later.memory later.cpu
+            → later.cpu.bytes ≡ cur.cpu.bytes
+            → later.cpu.registers.x r_sec ≡ word cur.cpu p
+            → later.cpu.registers.x r_acc ≡ word cur.cpu v
+            → AtArm64 this.host.setting.image tail (past (put r_acc v) (past (put r_sec p) pc))
+            → later.cpu.registers.pc ≡ past (put r_acc v) (past (put r_sec p) pc)
+            → Reaches machine this.host.setting goal later)
+        → Reaches machine this.host.setting goal cur
+    prepare_pair p v tail pc cur pin vin ready code at next =
+        prepare r_sec p _ pc cur omega pin ready code at λ mid m1 first addr rest loc.
+          prepare r_acc v tail _ mid omega vin first rest loc λ last m2 second value placed here.
+            next last (same_meta_trans m1 m2) second (value.bytes ∙ addr.bytes)
+              (value.other r_sec omega omega ∙ addr.has)
+              (value.has ∙ ap (λ b. passed_word (frame_pointer this) b v) addr.bytes) placed here
+
+    pub prepare_cas : (p expected new : Passed) (tail : Code) (pc : ℕ) (cur : State machine)
+        → InPlan this.prepared.plan p
+        → InPlan this.prepared.plan expected
+        → InPlan this.prepared.plan new
+        → Ready this scope locals cur.memory cur.cpu
+        → AtArm64 this.host.setting.image
+            (put r_sec p ++ put r_acc expected ++ put 2 new ++ tail)
+            pc
+        → cur.cpu.registers.pc ≡ pc
+        → ((later : State machine)
+            → SameMeta cur later
+            → Ready this scope locals later.memory later.cpu
+            → later.cpu.bytes ≡ cur.cpu.bytes
+            → later.cpu.registers.x r_sec ≡ word cur.cpu p
+            → later.cpu.registers.x r_acc ≡ word cur.cpu expected
+            → later.cpu.registers.x 2 ≡ word cur.cpu new
+            → let loc = past (put 2 new) (past (put r_acc expected) (past (put r_sec p) pc)) in
+              AtArm64 this.host.setting.image tail loc
+              → later.cpu.registers.pc ≡ loc
+              → Reaches machine this.host.setting goal later)
+        → Reaches machine this.host.setting goal cur
+    prepare_cas p expected new tail pc cur pin ein nin ready code at next =
+        prepare_pair p expected _ pc cur pin ein ready code at
+          λ mid m1 first bytes addr old rest loc.
+            prepare 2 new tail _ mid omega nin first rest loc λ last m2 second value placed here.
+              next last (same_meta_trans m1 m2) second (value.bytes ∙ bytes)
+                (value.other r_sec omega omega ∙ addr) (value.other r_acc omega omega ∙ old)
+                (value.has ∙ ap (λ b. passed_word (frame_pointer this) b new) bytes) placed here
+
+  -- A load has no incoming value. Swap/add have one and CAS has two.
+  pub data Inputs : Operation → Type 0 where
+    load : Inputs acquire
+    swap : Passed → Inputs exchange
+    add : Passed → Inputs increment
+    cas : Passed → Passed → Inputs compare
+
+  abbrev pub setup : {op : Operation} → Inputs op → Code → Code
+  setup load tail = tail
+  setup (swap v) tail = put r_acc v ++ tail
+  setup (add v) tail = put r_acc v ++ tail
+  setup (cas old new) tail = put r_acc old ++ put 2 new ++ tail
+
+  abbrev pub planned : {op : Operation} → Inputs op → Type 0
+  planned load = Unit
+  planned (swap v) = InPlan this.prepared.plan v
+  planned (add v) = InPlan this.prepared.plan v
+  planned (cas old new) = InPlan this.prepared.plan old × InPlan this.prepared.plan new
+
+  abbrev pub loaded : {op : Operation} → Inputs op → Cpu Registers → Registers → Type 0
+  loaded load _ _ = Unit
+  loaded (swap v) before after = after.x r_acc ≡ word before v
+  loaded (add v) before after = after.x r_acc ≡ word before v
+  loaded (cas old new) before after =
+      (after.x r_acc ≡ word before old) × (after.x 2 ≡ word before new)
+
+  pub setup_runs :
+      {scope : Scope this} {locals : Locals} {goal : GoalArm64 this} {op : Operation} (p : Passed)
+      (args : Inputs op) (tail : Code) (pc : ℕ) (cur : State machine)
+      → InPlan this.prepared.plan p
+      → planned args
+      → Ready this scope locals cur.memory cur.cpu
+      → AtArm64 this.host.setting.image (put r_sec p ++ setup args tail) pc
+      → cur.cpu.registers.pc ≡ pc
+      → ((later : State machine) (start : ℕ)
+          → SameMeta cur later
+          → Ready this scope locals later.memory later.cpu
+          → later.cpu.bytes ≡ cur.cpu.bytes
+          → later.cpu.registers.x r_sec ≡ word cur.cpu p
+          → loaded args cur.cpu later.cpu.registers
+          → AtArm64 this.host.setting.image tail start
+          → later.cpu.registers.pc ≡ start
+          → past (put r_sec p ++ setup args tail) pc ≡ past tail start
+          → Reaches machine this.host.setting goal later)
+      → Reaches machine this.host.setting goal cur
+  setup_runs p load tail pc cur pin _ ready code at next =
+      prepare r_sec p tail pc cur omega pin ready code at λ later meta now addr placed loc.
+        next later _ meta now addr.bytes addr.has tt placed loc (past-join _ _ pc)
+  setup_runs p (swap v) tail pc cur pin vin ready code at next =
+      prepare_pair p v tail pc cur pin vin ready code at λ later meta now bytes addr val placed loc.
+        next later _ meta now bytes addr val placed loc (past-join _ _ pc ∙ past-join _ _ _)
+  setup_runs p (add v) tail pc cur pin vin ready code at next =
+      prepare_pair p v tail pc cur pin vin ready code at λ later meta now bytes addr val placed loc.
+        next later _ meta now bytes addr val placed loc (past-join _ _ pc ∙ past-join _ _ _)
+  setup_runs p (cas old new) tail pc cur pin both ready code at next =
+      prepare_cas p old new tail pc cur pin both.0 both.1 ready code at
+        λ later meta now bytes addr val repl placed loc.
+          next later _ meta now bytes addr (val, repl) placed loc
+            (past-join _ _ pc ∙ past-join _ _ _ ∙ past-join _ _ _)
+
+  -- Common machine proof for a complete sequence. The caller establishes
+  -- the MIR relation using the words read from the original frame.
+  pub sequence_runs :
+      (op : Operation) (sz : AtomicSize) (access : Access) (scope : Scope this) (locals : Locals)
+      (target : Local) (home : Home) (rest : Flow → Computation) (goal : GoalArm64 this)
+      (cur : State machine) (p : Passed) (args : Inputs op) (pc : ℕ)
+      → this.prepared.plan.home target ≡ some home
+      → InPlan this.prepared.plan p
+      → planned args
+      → Ready this scope locals cur.memory cur.cpu
+      → cur.cpu.registers.pc ≡ pc
+      → ((later : State machine)
+          → SameMeta cur later
+          → Ready this scope locals later.memory later.cpu
+          → later.cpu.bytes ≡ cur.cpu.bytes
+          → later.cpu.registers.x r_sec ≡ word cur.cpu p
+          → loaded args cur.cpu later.cpu.registers
+          → Matches this op sz access scope locals target home rest goal later)
+      → let code = put r_sec p ++ setup args (emit (opcode op sz) ++ keep_result home) in
+        AtArm64 this.host.setting.image code pc
+        → Continuation this scope (past code pc) rest goal
+        → Reaches machine this.host.setting goal cur
+  sequence_runs op sz access scope locals target home rest goal cur p args pc found pin inputs ready
+        at matches code next =
+      setup_runs p args (emit (opcode op sz) ++ keep_result home) pc cur pin inputs ready code at
+        λ now start meta still bytes addr values placed loc ends.
+          access_runs this op sz access scope locals target home rest goal now start _ found loc
+            placed (sym ends) (matches now meta still bytes addr values)
+            still.frame.is_laid_out.in_frame.agree next

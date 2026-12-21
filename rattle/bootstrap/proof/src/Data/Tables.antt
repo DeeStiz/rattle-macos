@@ -56,7 +56,7 @@ is_inside list index _ found =
     ]
 
 mod _ (declarations : Declarations) where
-  method_is_declared : (witness : Concrete) (trait : TraitId) (index : ℕ) (callee : Callee)
+  pub method_is_declared : (witness : Concrete) (trait : TraitId) (index : ℕ) (callee : Callee)
       → method_of declarations witness trait index [] ≡ some callee
       → (impl : Impl) × (impl_of declarations witness ≡ some impl)
         × (trait ≡ impl.trait)
@@ -71,7 +71,7 @@ mod _ (declarations : Declarations) where
       (impl, is_impl, grind_qf only same, is_inside impl.methods index entry is_entry)
   method_is_declared _ _ _ _ never = absurd (cc only never)
 
-  part_is_declared : (depth : ℕ) (witness : Concrete) (index : ℕ) (part : Concrete)
+  pub part_is_declared : (depth : ℕ) (witness : Concrete) (index : ℕ) (part : Concrete)
       → part_of declarations depth witness index ≡ some part
       → (impl : Impl) × (impl_of declarations witness ≡ some impl) × (index < length impl.parts)
   part_is_declared (suc depth) (witness_of id arguments) index _ found =
@@ -93,7 +93,7 @@ mod _ (declarations : Declarations) where
   has_no_impl _ _ _ = refl
 
   mod _ (witness : Concrete) (impl : Impl) where
-    method_cases : (index : ℕ) (it : Chunk)
+    pub method_cases : (index : ℕ) (it : Chunk)
         → method_word declarations witness impl index ≡ some it
         → (found : Option Callee) → method_of declarations witness impl.trait index [] ≡ found
         → (size_of it ≡ 8)
@@ -110,7 +110,7 @@ mod _ (declarations : Declarations) where
         (ap size_of (sym same), λ _ never. absurd (cc only never),
           λ declares. absurd (grind_qf only (declares, is_not)))
 
-    part_cases : (index : ℕ) (it : Chunk)
+    pub part_cases : (index : ℕ) (it : Chunk)
         → part_word declarations witness impl index ≡ some it
         → (found : Option Concrete)
         → part_of declarations declarations.limits.max_type_depth witness index ≡ found
@@ -218,7 +218,7 @@ mod _ (mapped : Mapped) {program : Program} {places : Places} {is_listed : Stati
   base = mapped.program.base
 
   abbrev address : Item → ℕ
-  address = address_in mapped places
+  address = address_in mapped.program.base places
 
   record HasChunks (at : ℕ) (chunks : List Chunk) : Type 0 where
     are_placed : AllPlaced places chunks
@@ -271,7 +271,7 @@ mod _ (mapped : Mapped) {program : Program} {places : Places} {is_listed : Stati
       → IsAt base places item (address item) × HasWord image (at + start) (address item + addend)
   has_pointer at start _ item addend _ has fits same is_small placed bytes =
       let is_placed = (subst (IsPlaced places) same placed).0 in
-      (is_at_address mapped places item is_placed,
+      (is_at_address mapped.program.base places item is_placed,
         record {
           is_word = omega only (is_small, is_mapped mapped places given item is_placed);
           each = λ i early.

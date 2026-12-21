@@ -1,0 +1,31 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use super::{host, io, INTERRUPTED, IO_ERROR};
+
+/// Stream a NUL-terminated path to an already open descriptor. The caller
+/// owns the output and supplies a disjoint writable scratch buffer. Return
+/// zero or the first negative errno. The input descriptor is always closed.
+pub unsafe fn copy_to(path: *const u8, output: i32, buffer: *mut u8, size: usize) -> isize {
+    if size == 0 { return IO_ERROR; }
+    let fd = unsafe { open_read(path) };
+    if fd < 0 { return fd; }
+    let status = unsafe { transfer(fd as i32, output, buffer, size) };
+    let closed = unsafe { host::close(fd as i32) };
+    if status < 0 { status } else { closed }
+}
+
+unsafe fn transfer(input: i32, output: i32, buffer: *mut u8, size: usize) -> isize {
+    loop {
+        let n = unsafe { io::read(input, buffer, size) };
+        if n <= 0 { return n; }
+        let status = unsafe { io::write_all(output, buffer, n as usize) };
+        if status < 0 { return status; }
+    }
+}
+
+pub(crate) unsafe fn open_read(path: *const u8) -> isize {
+    loop {
+        let fd = unsafe { host::open_read(path) };
+        if fd != INTERRUPTED { return fd; }
+    }
+}

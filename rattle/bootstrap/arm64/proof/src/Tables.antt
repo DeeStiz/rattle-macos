@@ -1,0 +1,173 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Each witness row contains a method descriptor and a component table.
+-- The offsets in both columns are relative to the table, even for later rows.
+
+from Prim.Native.Nat use max, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.object.specs.Code use little_endian
+from Rattle.x64_refinement.specs.Convention use word_bytes
+from Rattle.x64_refinement.specs.Lemmas.Values use word_bytes-suc, word_bytes-zero
+from RattleDenotation.Expressions use declares_method, impl_of, method_of
+from RattleFunction.Processor use Image
+from RattleLanguage.Options use is_some
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Syntax use Impl
+from RattleLanguage.Types use Concrete, Declarations
+from RattleMini.Chunks use Chunk, pointer
+from RattleMini.Code use Code, bytes_before, piece
+from RattleMini.Data use method_word, part_word
+from RattleMini.Item use Item, Places, descriptor_item, table_item
+from RattleMiniArm64.Program use relative, relative_word, table_rows
+from RattleMiniArm64Proof.Host use DynamicTables, RelativeWord
+from RattleMiniArm64Proof.Placed use AtArm64, code_byte_is, moved_arm64, split_arm64
+from RattleMiniProof.Data.Tables use method_cases, method_is_declared, part_cases, part_is_declared
+from RattleMiniProof.Host use HasWord
+from native.List use get_or, length
+from std.Bool use true
+from std.List use [], ◌++◌
+from std.Option use some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+little_byte :
+    (count n i : ℕ) → i < count → get_or (little_endian count n ++ []) i 0 ≡ word_bytes n i
+unfolding little_endian
+little_byte zero _ _ never = absurd (omega only never)
+little_byte (suc _) n zero _ = sym (word_bytes-zero n)
+little_byte (suc count) n (suc i) inside =
+    little_byte count (n / 256) i (omega only inside) ∙ sym (word_bytes-suc n i)
+
+pub image_word :
+    {image : Image} {at n : ℕ} → AtArm64 image (piece 8 n) at → n < 2 ^ 64 → HasWord image at n
+unfolding bytes_before little_endian
+image_word {image} {at} {n} located fits = record {
+  is_word = fits;
+  each = λ i inside.
+      let byte = located.placed.has_text.byte i inside in
+      (code_byte_is {image = image} {from = at} (at + i) _ byte).1
+      ∙ ap some (little_byte 8 n i inside);
+}
+
+mod _ (decl : Declarations) (image : Image) (base : ℕ) (places : Places) where
+  abbrev pub Emitted : Type 0
+  Emitted =
+      (w : Concrete) (off : ℕ) (impl : Impl)
+      → places (table_item w) ≡ some off
+      → impl_of decl w ≡ some impl
+      → (body : Code) × (table_rows places off decl w impl
+            (suc (max (length impl.methods) (length impl.parts))) 0
+          ≡ some body)
+        × AtArm64 image body (base + off)
+
+  mod _ (w : Concrete) (off : ℕ) (impl : Impl) where
+    record Row (index : ℕ) : Type 0 where
+      method : Chunk
+      part : Chunk
+      has_method : method_word decl w impl index ≡ some method
+      has_part : part_word decl w impl index ≡ some part
+      x : ℕ
+      y : ℕ
+      first : relative_word places off method ≡ some x
+      second : relative_word places off part ≡ some y
+      left : AtArm64 image (piece 8 x) (base + off + 16 * index)
+      right : AtArm64 image (piece 8 y) (base + off + 16 * index + 8)
+
+    row : (count start index : ℕ) (body : Code)
+        → table_rows places off decl w impl count start ≡ some body
+        → AtArm64 image body (base + off + 16 * start)
+        → index < count
+        → Row (start + index)
+    unfolding table_rows
+    row zero _ _ _ _ _ never = absurd (omega only never)
+    row (suc count) start index body emitted at inside =
+        let (m, hm, a) = bind_found (method_word decl w impl start) _ emitted in
+        let (p, hp, b) = bind_found (part_word decl w impl start) _ a in
+        let (x, hx, c) = bind_found (relative_word places off m) _ b in
+        let (y, hy, d) = bind_found (relative_word places off p) _ c in
+        let (tail, more, same) =
+          bind_found (table_rows places off decl w impl count (suc start)) _ d in
+        let (left, rest) =
+          split_arm64 (piece 8 x) _ refl (rw (← some-injective _ body same) at at) in
+        let (right, next) = split_arm64 (piece 8 y) tail refl rest in
+        elim index as (λ n. n < suc count → Row (start + n)) [
+          | zero ↦ λ _.
+              let one : Row start = record {
+                method = m;
+                part = p;
+                has_method = hm;
+                has_part = hp;
+                x = x;
+                y = y;
+                first = hx;
+                second = hy;
+                left = left;
+                right = right;
+              } in
+              subst Row (omega only) one
+          | suc n ↦ λ small.
+              subst Row (omega only) (
+                row count (suc start) n tail more (moved_arm64 (omega only) next)
+                  (omega only small))
+        ]
+          inside
+
+  mod _ (emitted : Emitted)
+      (fits : (item : Item) (off : ℕ)
+        → places item ≡ some off
+        → off < 2 ^ 31 × base + off + 8 < 2 ^ 47) where
+    present : (w : Concrete) (off : ℕ) (impl : Impl) (index : ℕ)
+        → places (table_item w) ≡ some off
+        → impl_of decl w ≡ some impl
+        → index < suc (max (length impl.methods) (length impl.parts))
+        → Row w off impl index
+    present w off impl index pos known inside =
+        let (body, built, at) = emitted w off impl pos known in
+        subst (Row w off impl) (omega only)
+          (row w off impl _ 0 index body built (moved_arm64 (omega only) at) inside)
+
+    points : (w : Concrete) (off : ℕ) (item : Item) (extra slot n : ℕ)
+        → places (table_item w) ≡ some off
+        → extra ≤ 8
+        → relative_word places off (pointer item extra) ≡ some n
+        → AtArm64 image (piece 8 n) slot
+        → (target : ℕ) × (places item ≡ some target)
+          × RelativeWord image slot (base + off) (base + target + extra)
+    points w off item extra slot n found small ready at =
+        let (target, pos, same) = bind_found (places item) _ ready in
+        let exact : relative off (target + extra) ≡ n = some-injective _ _ same in
+        (target, pos, (n, image_word at (omega only exact),
+          omega only (exact, fits item target pos, fits (table_item w) off found, small)))
+
+    pub linked_tables : DynamicTables decl image base places
+    linked_tables = record {
+      method = λ w addr trait index callee (off, pos, eq) found.
+          let (impl, known, same, inside) = method_is_declared decl w trait index callee found in
+          let r = present w off impl index pos known (omega only inside) in
+          let cases = method_cases decl w impl index r.method r.has_method _ refl in
+          let own = ap (λ t. method_of decl w t index []) (sym same) in
+          let (target, there, has) =
+            points w off (descriptor_item callee) 8 _ r.x pos (omega only)
+              (rw (cases.1 callee (own ∙ found)) at r.first) r.left in
+          (base + target + 8, (base + target, (target, there, refl), refl), rw eq has);
+      part = λ w addr index own (off, pos, eq) found.
+          let (impl, known, inside) =
+            part_is_declared decl decl.limits.max_type_depth w index own found in
+          let r = present w off impl index pos known (omega only inside) in
+          let cases = part_cases decl w impl index r.part r.has_part _ refl in
+          let (target, there, has) =
+            points w off (table_item own) 0 _ r.y pos (omega only)
+              (rw (cases.1 own found) at r.second) r.right in
+          (base + target, (target, there, refl),
+            rw eq (subst (RelativeWord image _ (base + off)) (omega only) has));
+      has_all = λ w addr impl index (off, pos, _) known.
+          (λ inside.
+              let r = present w off impl index pos known (omega only inside) in
+              (part_cases decl w impl index r.part r.has_part _ refl).2 inside,
+            λ trait declares.
+              let facts : (trait ≡ impl.trait) × (index < length impl.methods) =
+                grind_qf only declares in
+              let r = present w off impl index pos known (omega only facts.1) in
+              ap (λ it. is_some (method_of decl w it index [])) facts.0
+              ∙ (method_cases decl w impl index r.method r.has_method _ refl).2
+                  (subst (λ it. declares_method w it index impl ≡ true) facts.0 declares));
+    }

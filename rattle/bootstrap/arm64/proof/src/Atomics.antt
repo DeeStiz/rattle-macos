@@ -1,0 +1,338 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The LSE instruction between operand setup and result writeback. At this
+-- boundary x1 holds the address, x0 the incoming value (expected for CAS)
+-- and x2 the replacement for CAS. The instruction returns the old value in x0.
+from Rattle.assembler.specs.Instructions use LockedOp
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌
+from Rattle.x64_refinement.specs.Convention use Holds, word_bytes
+from RattleArm64.Decode use decode, encode
+from RattleArm64.Processor use arm64
+from RattleArm64.Step use
+    MayRun, Registers, Step, advance, exec_instr, is_stxr_fail, read_sp, read_xzr, step_outcome,
+    write_xzr
+from RattleArm64.Syntax use
+    AtomicSize, Instr, a1, a2, a4, a8, atomic_cas, atomic_rmw, atomic_size_bits, atomic_size_bytes,
+    dmb, ish, ldadd, load_acquire, swp
+from RattleArm64.Words use read_le, trunc, write_le
+from RattleDenotation.Context use Context, has_type
+from RattleDenotation.Denotation use Flow, normally
+from RattleDenotation.Expressions use Locals, update
+from RattleFunction.Operations use HasFaulted, IsAtomic, perform_atomic, resumed
+from RattleFunction.Processor use Access, Cpu, Image, Rights, atomic, reads, updates
+from RattleFunction.Simulation use
+    InSync, Reaches, State, Synchronizes, after_instruction, after_step, by_atomic, faults,
+    synchronizes
+from RattleLanguage.Bytes use Range, range
+from RattleLanguage.Options use bind
+from RattleLanguage.Syntax use Local, Operand, Ty, local_types
+from RattleLanguage.Value use Value
+from RattleMachine.Thread use Computation, Thread
+from RattleMemory.Memory use Memory
+from RattleMemory.Result use done
+from RattleMini.Frames use Home, Plan
+from RattleMini.Statements.Calls use as_word, is_word
+from RattleMiniArm64.A64 use r_acc, r_sec
+from RattleMiniArm64.Code use emit, ◌++◌
+from RattleMiniArm64.Statements.Atomics use
+    at_pointer, exchange_code, fence_code, load_code, rmw_op, update_code
+from RattleMiniArm64.Statements.Calls use keep_result, put
+from RattleMiniArm64Proof.Host use mini_abi
+from RattleMiniArm64Proof.Invariant use Activation, GoalArm64, Ready, Scope, encoding_in
+from RattleMiniArm64Proof.Placed use
+    AtArm64, ends_low_arm64, size_of_emit_mod4, size_of_emit_valid, split_arm64
+from RattleMiniArm64Proof.Step use checked_opcode
+from RattleMiniArm64Proof.WordResult use Continuation, atomic_result
+from RattleMiniProof.Machine.Placed use past, past-join
+from native.Bool use eqb, eqb-eq-true_iff
+from native.List use get_elem?
+from std.Bool use cond, true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some, some-injective
+from std.Path use refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+pub data Operation : Type 0 where
+  acquire exchange increment compare : Operation
+
+abbrev pub opcode : Operation → AtomicSize → Instr
+opcode acquire size = load_acquire size r_sec r_acc
+opcode exchange size = atomic_rmw size swp true true r_acc r_sec r_acc
+opcode increment size = atomic_rmw size ldadd true true r_acc r_sec r_acc
+opcode compare size = atomic_cas size true true r_acc r_sec 2
+
+abbrev RoundTrip : Instr → Type 0
+RoundTrip i = (w : ℕ) → encode i ≡ some w → (w < 2 ^ 32) × (decode w ≡ some i)
+
+round_trip : (op : Operation) (size : AtomicSize) → RoundTrip (opcode op size)
+round_trip acquire a1 w encoded = rw (← some-injective _ w encoded) (omega, refl)
+round_trip acquire a2 w encoded = rw (← some-injective _ w encoded) (omega, refl)
+round_trip acquire a4 w encoded = rw (← some-injective _ w encoded) (omega, refl)
+round_trip acquire a8 w encoded = rw (← some-injective _ w encoded) (omega, refl)
+round_trip exchange a1 w encoded = rw (← some-injective _ w encoded) (omega, refl)
+round_trip exchange a2 w encoded = rw (← some-injective _ w encoded) (omega, refl)
+round_trip exchange a4 w encoded = rw (← some-injective _ w encoded) (omega, refl)
+round_trip exchange a8 w encoded = rw (← some-injective _ w encoded) (omega, refl)
+round_trip increment a1 w encoded = rw (← some-injective _ w encoded) (omega, refl)
+round_trip increment a2 w encoded = rw (← some-injective _ w encoded) (omega, refl)
+round_trip increment a4 w encoded = rw (← some-injective _ w encoded) (omega, refl)
+round_trip increment a8 w encoded = rw (← some-injective _ w encoded) (omega, refl)
+round_trip compare a1 w encoded = rw (← some-injective _ w encoded) (omega, refl)
+round_trip compare a2 w encoded = rw (← some-injective _ w encoded) (omega, refl)
+round_trip compare a4 w encoded = rw (← some-injective _ w encoded) (omega, refl)
+round_trip compare a8 w encoded = rw (← some-injective _ w encoded) (omega, refl)
+
+pub record Retires (image : Image) (rights : Rights) (before after : Cpu Registers) : Type 0 where
+  pub may : MayRun image rights before
+  pub unique : (actual : Cpu Registers) → Step image rights before actual → actual ≡ after
+
+single : {image : Image} {rights : Rights} {before after : Cpu Registers} (i : Instr)
+    → RoundTrip i
+    → AtArm64 image (emit i) before.registers.pc
+    → ((actual : Cpu Registers) → is_stxr_fail i before actual → ⊥)
+    → exec_instr rights i before ≡ some after
+    → Retires image rights before after
+single {before = before} {after = after} i rt placed no_fail ok =
+    let (w, at, dec) = checked_opcode i i placed rt in
+    record {
+      may = record { word = w; instr = i; fetched = at; decoded = dec; runs = grind_qf only ok };
+      unique = λ actual step. elim (step_outcome at dec step) [
+        | inl run ↦ some-injective actual after (sym run ∙ ok)
+        | inr failed ↦ absurd (no_fail actual failed)
+      ];
+    }
+
+mod _ (cpu : Cpu Registers) (size : AtomicSize) where
+  abbrev address : ℕ
+  address = read_sp cpu.registers r_sec
+
+  abbrev count : ℕ
+  count = atomic_size_bytes size
+
+  abbrev part : Range
+  part = range address count
+
+  abbrev pub rights : Operation → Rights
+  rights acquire = atomic (reads part)
+  rights _ = atomic (updates part)
+
+  abbrev old : ℕ
+  old = read_le count cpu.bytes address
+
+  abbrev operand : ℕ → ℕ
+  operand reg = trunc (atomic_size_bits size) (read_xzr cpu.registers reg)
+
+  abbrev pub result : Operation → Cpu Registers
+  result op = record {
+    registers = advance (write_xzr (eqb count 8) r_acc old cpu.registers);
+    bytes = elim op [
+      | acquire ↦ cpu.bytes
+      | exchange ↦ write_le count (trunc (atomic_size_bits size) (operand r_acc)) address cpu.bytes
+      | increment ↦
+          write_le count (trunc (atomic_size_bits size) (old + operand r_acc)) address cpu.bytes
+      | compare ↦
+          cond (eqb old (operand r_acc)) (write_le count (operand 2) address cpu.bytes) cpu.bytes
+    ];
+  }
+
+  executes : (op : Operation)
+      → address % count ≡ 0
+      → exec_instr (rights op) (opcode op size) cpu ≡ some (result op)
+  executes acquire aligned =
+      rw (aligned, (eqb-eq-true_iff address address).1 refl, (eqb-eq-true_iff count count).1 refl)
+        refl
+  executes exchange aligned =
+      rw (aligned, (eqb-eq-true_iff address address).1 refl, (eqb-eq-true_iff count count).1 refl)
+        refl
+  executes increment aligned =
+      rw (aligned, (eqb-eq-true_iff address address).1 refl, (eqb-eq-true_iff count count).1 refl)
+        refl
+  executes compare aligned =
+      rw (aligned, (eqb-eq-true_iff address address).1 refl, (eqb-eq-true_iff count count).1 refl)
+        refl
+
+  pub retires : {image : Image} (op : Operation)
+      → AtArm64 image (emit (opcode op size)) cpu.registers.pc
+      → address % count ≡ 0
+      → Retires image (rights op) cpu (result op)
+  retires op placed aligned =
+      single (opcode op size) (round_trip op size) placed (never op) (executes op aligned)
+    where
+      never : (o : Operation) (actual : Cpu Registers) → is_stxr_fail (opcode o size) cpu actual → ⊥
+      never acquire _ h = h
+      never exchange _ h = h
+      never increment _ h = h
+      never compare _ h = h
+
+pub fence : {image : Image} (before : Cpu Registers) (address : ℕ)
+    → AtArm64 image fence_code before.registers.pc
+    → Retires image
+        (atomic (updates (range address 1)))
+        before
+        (record before { registers = advance before.registers })
+unfolding emit fence_code
+fence before address placed =
+    single (dmb ish) (λ w encoded. rw (← some-injective _ w encoded) (omega, refl)) placed
+      (λ _ h. h) refl
+
+-- Pin the instruction proved above to each emitted sequence, including the
+-- register convention used by operand setup and result writeback.
+mod _ (context : Context) (plan : Plan) (ty : Ty) (home : Home) (p : Operand) where
+  pub load_shape :
+      load_code context plan ty home p
+      ≡ at_pointer context plan ty home p λ sz. some (emit (opcode acquire sz) ++ keep_result home)
+  unfolding load_code
+  load_shape = refl
+
+  pub swap_shape : (value : Operand)
+      → update_code context plan ty home LockedOp.Swap p value
+        ≡ at_pointer context plan ty home p λ sz.
+          bind
+            (as_word context plan value)
+            λ it. some (put r_acc it ++ emit (opcode exchange sz) ++ keep_result home)
+  unfolding update_code rmw_op
+  swap_shape value = refl
+
+  pub add_shape : (value : Operand)
+      → update_code context plan ty home LockedOp.Add p value
+        ≡ at_pointer context plan ty home p λ sz.
+          bind
+            (as_word context plan value)
+            λ it. some (put r_acc it ++ emit (opcode increment sz) ++ keep_result home)
+  unfolding update_code rmw_op
+  add_shape value = refl
+
+  pub cas_shape : (expected value : Operand)
+      → exchange_code context plan ty home p expected value
+        ≡ at_pointer context plan ty home p λ sz. bind (as_word context plan expected) λ old.
+          bind
+            (as_word context plan value)
+            λ it. some (put r_acc old ++ put 2 it ++ emit (opcode compare sz) ++ keep_result home)
+  unfolding exchange_code
+  cas_shape expected value = refl
+
+-- Discharge both machine obligations of by_atomic with the same deterministic
+-- instruction. Compute the result from the synchronized CPU, since another
+-- thread may have changed the operand before this access.
+mod _ {image_base : ℕ} (this : Activation image_base) where
+  abbrev machine : RattleFunction.Processor.Processor
+  machine = arm64 (mini_abi image_base this.host.places)
+
+  abbrev setting : RattleFunction.Processor.Setting
+  setting = this.host.setting
+
+  pub atomic_step :
+      (goal : GoalArm64 this) (now : State machine) (access : Access)
+      (effect : Cpu Registers → Cpu Registers)
+      → IsAtomic setting now.memory now.thread access
+      → InSync machine setting now
+      → ((before : State machine) (thread : Thread) (memory : Memory)
+          → Synchronizes machine setting now before
+          → perform_atomic before.thread before.memory ≡ done (thread, memory)
+          → Retires setting.image (atomic access) before.cpu (effect before.cpu)
+            × InSync machine setting (record before { memory = memory; cpu = effect before.cpu }))
+      → ((before after : State machine) (thread : Thread) (memory : Memory)
+          → Synchronizes machine setting now before
+          → perform_atomic before.thread before.memory ≡ done (thread, memory)
+          → Synchronizes machine setting
+              (after_instruction machine setting
+                (after_step machine setting before thread memory)
+                (effect before.cpu))
+              after
+          → Reaches machine setting goal after)
+      → Reaches machine setting goal now
+  atomic_step goal now access effect allowed agree matches resume =
+      by_atomic allowed agree
+        (λ before thread memory sync performed.
+          let (runs, exact) = matches before thread memory sync performed in
+          (runs.may,
+            λ cpu step.
+              subst⁻¹ (λ c. InSync machine setting (record before { memory = memory; cpu = c }))
+                (runs.unique cpu step) exact))
+        λ before after thread memory cpu sync performed step again.
+          let runs = (matches before thread memory sync performed).0 in
+          resume before after thread memory sync performed (rw (runs.unique cpu step) at again)
+
+  -- The MIR-specific proof supplies the memory relation and typed result.
+  -- Synchronization may change bytes and provenance, but never registers.
+  pub synced_registers :
+      (a b : State machine) → Synchronizes machine setting a b → b.cpu.registers ≡ a.cpu.registers
+  synced_registers _ _ (synchronizes _ _ _ _) = refl
+
+  mod _ (op : Operation) (sz : AtomicSize) (access : Access) (scope : Scope this) (locals : Locals)
+      (target : Local) (home : Home) (rest : Flow → Computation) (goal : GoalArm64 this)
+      (now : State machine) where
+    abbrev effect : Cpu Registers → Cpu Registers
+    effect cpu = result cpu sz op
+
+    pub record Returned (after : State machine) : Type 0 where
+      pub value : Value
+      pub ty : Ty
+      pub listed : get_elem? (local_types this.prepared.f) target ≡ some ty
+      pub typed : has_type this.prepared.context value ty ≡ true
+      pub direct : is_word home.type ≡ true
+      pub thread :
+          after.thread ≡ resumed (rest (normally (update locals target value))) this.site.callers
+      pub frames : after.frames ≡ scope.frames
+      pub ready : Ready this scope locals after.memory after.cpu
+      pub holds :
+          Holds this.prepared.context.declarations
+            (encoding_in this after.memory)
+            value
+            (word_bytes (after.cpu.registers.x r_acc))
+
+    pub record Matches : Type 0 where
+      pub allowed : rights now.cpu sz op ≡ atomic access
+      pub one : IsAtomic setting now.memory now.thread access
+      pub changes : (before : State machine) (thread : Thread) (memory : Memory)
+          → Synchronizes machine setting now before
+          → perform_atomic before.thread before.memory ≡ done (thread, memory)
+          → (read_sp before.cpu.registers r_sec % atomic_size_bytes sz ≡ 0)
+            × InSync machine setting (record before { memory = memory; cpu = effect before.cpu })
+      pub gives : (before after : State machine) (thread : Thread) (memory : Memory)
+          → Synchronizes machine setting now before
+          → perform_atomic before.thread before.memory ≡ done (thread, memory)
+          → Synchronizes machine setting
+              (after_instruction machine setting
+                (after_step machine setting before thread memory)
+                (effect before.cpu))
+              after
+          → HasFaulted after.thread ⊎ Returned after
+
+    pub access_runs : (pc end : ℕ)
+        → this.prepared.plan.home target ≡ some home
+        → now.cpu.registers.pc ≡ pc
+        → AtArm64 setting.image (emit (opcode op sz) ++ keep_result home) pc
+        → past (emit (opcode op sz) ++ keep_result home) pc ≡ end
+        → Matches
+        → InSync machine setting now
+        → Continuation this scope end rest goal
+        → Reaches machine setting goal now
+    access_runs pc end found at code ends match agree next =
+        let instr = emit (opcode op sz) in
+        let (first, store) = split_arm64 _ _ (size_of_emit_mod4 _) code in
+        atomic_step goal now access effect match.one agree
+          (λ before thread memory sync performed.
+            let same = synced_registers now before sync in
+            let loc : AtArm64 setting.image instr before.cpu.registers.pc = rw (same, at) first in
+            let (aligned, changed) = match.changes before thread memory sync performed in
+            let permitted : rights before.cpu sz op ≡ atomic access = rw same match.allowed in
+            (subst (λ r. Retires setting.image r before.cpu (effect before.cpu)) permitted
+                (retires before.cpu sz op loc aligned),
+              changed))
+          λ before after thread memory sync performed again.
+            elim (match.gives before after thread memory sync performed again) [
+              | inl bad ↦ faults bad
+              | inr returned ↦
+                  let old = synced_registers now before sync in
+                  let new = synced_registers _ after again in
+                  let loc : after.cpu.registers.pc ≡ past instr pc =
+                    rw (new, old, at)
+                      (omega only
+                        (size_of_emit_valid _ first.placed.is_valid, ends_low_arm64 first)) in
+                  atomic_result this {rest = rest}
+                    (record { memory = after.memory; touched = after.touched }) after.cpu
+                    returned.value _ target home returned.ty found returned.listed returned.typed
+                    returned.ready returned.holds returned.direct store
+                    (sym (past-join _ _ _) ∙ ends) next after returned.thread refl returned.frames
+                    refl refl loc
+            ]

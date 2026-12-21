@@ -1,0 +1,621 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Static and thread-local addresses and exposed pointer provenance on arm64.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌
+from Rattle.x64_refinement.specs.Lemmas.Values use cond_found
+from RattleArm64.Processor use arm64
+from RattleArm64.Step use Registers
+from RattleDenotation.Context use Action, Context, as_usize, performs, type_layout, usize_value
+from RattleDenotation.Denotation use Flow, finish_with, normally, or_fault, run_action
+use RattleDenotation.Expressions as Mir
+from RattleDenotation.Expressions use
+    Locals, evaluate as evaluate_mir, nonzero_addresses, pointer_to
+from RattleDenotation.Intrinsics use intrinsic_action
+from RattleDenotation.Operations use Call, Op, find_thread_local, on_memory, on_world
+from RattleFunction.Agreement use IsPublic, IsWellFormed, block_is, is_own, is_real
+from RattleFunction.Frames use frames_after
+from RattleFunction.Operations use
+    Finds, IsLocal, at_builtin, finds_exposed, finds_thread_local, perform_local, resumed,
+    touched_after
+from RattleFunction.Processor use Cpu, program_in
+from RattleFunction.Proofs.Blocks use set_changes
+from RattleFunction.Proofs.Frame use
+    after_change, block_found, callers_stay_private, change_agrees, change_grows,
+    frame_after_others, own_view
+from RattleFunction.Proofs.Moves use from_done, public_is_shared
+from RattleFunction.Simulation use
+    Reaches, State, Synchronizes, after_step, assumes, by_finding, by_memory, by_step, synchronizes
+from RattleInstances.Thread use ThreadStep, chooses
+from RattleIntegers.Integer use pos
+from RattleLanguage.Layout use Layout
+from RattleLanguage.MemoryOp use MemoryAnswer, MemoryOp, expose, find_exposed, find_static
+from RattleLanguage.Options use bind, is_some, only_if
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Syntax use
+    GenericArg, Local, Operand, StaticId, assign, expose_provenance, function, function_pointer,
+    intrinsic, known, local_types, static_pointer, table_pointer, thread_local_pointer, u64,
+    with_exposed_provenance
+from RattleLanguage.Target use address_space, unsigned_word
+from RattleLanguage.Types use instantiate, lookup
+from RattleLanguage.Value use
+    BlockId, Pointer, Provenance, Value, int, ptr, to_function, to_table, uninit
+from RattleMachine.Thread use Computation, at_node
+from RattleMachine.World use plain_access
+from RattleMemory.Memory use Block, Memory, MemoryChoice, block_id, mark_exposed
+from RattleMemory.Result use done, impossible
+from RattleMini.Frames use Home
+from RattleMini.Item use descriptor_item, local_item, static_item, table_item
+from RattleMini.Numbers use Number, of_word
+from RattleMini.Objects use plus, set
+use RattleMini.Operands as Operands
+from RattleMini.Operands use
+    callee_pointer, item_address, known_callee, pointer_to as descriptor, table
+from RattleMini.Simple use evaluate, run_intrinsic, simple
+from RattleMini.Words use Command, Word, add, address_of, binary, thread_pointer
+from RattleMiniArm64Proof.Host use mini_abi
+from RattleMiniArm64Proof.Invariant use
+    Activation, At, Described, GoalArm64, IsDoneBy, IsFrame, IsOwed, Ready, Scope, is_unreachable,
+    the_frame
+from RattleMiniArm64Proof.Simple use
+    faulted, finish, on_arm64, reads, refreshed, scene, selection, set_local
+from RattleMiniArm64Proof.TargetBridge use ctx_as_arm64_eq, ctx_as_x86, read_as_x86
+from RattleMiniProof.Activation.Assigning use object_of
+from RattleMiniProof.Control.Atomics.Spelling use some_found
+from RattleMiniProof.Invariant use Heap
+from RattleMiniProof.Machine.Meaning use CanCompute, value as value_of
+from RattleMiniProof.Objects.Scalars use gives_of_denotes
+from RattleMiniProof.Operands.Callees use same_function
+from RattleMiniProof.Operands.Places use by_option, number_value
+from RattleMiniProof.Simple.Memory.Steps use
+    gives_word, local_layout, static_answer, static_is_possible
+from RattleTrees.Node use Choice, choose, op, ◌⊕◌
+from RattleTrees.Proofs.Tree use bind_assoc, fault-bind, node-bind, pure-bind, root-node
+from RattleTrees.Tree use Tree, node, ◌>>=◌
+from native.List use set as set_block
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+mod _ {image_base : ℕ} (this : Activation image_base) where
+  abbrev machine : RattleFunction.Processor.Processor
+  machine = arm64 (mini_abi image_base this.host.places)
+
+  -- A plain memory step changes the MIR heap and access history. Its machine
+  -- instruction is still owed when the continuation runs.
+  pub memory_step :
+      {scope : Scope this} {goal : GoalArm64 this} {pc : ℕ} {cpu : Cpu Registers} (h : Heap)
+      (o : MemoryOp) (next : MemoryAnswer o → Computation) (choice : MemoryChoice o)
+      → IsLocal this.host.setting h.memory o choice
+      → ((skipped : ℕ) → ¬ (perform_local h.memory o choice skipped ≡ impossible))
+      → ((skipped : ℕ) (answer : MemoryAnswer o) (memory : Memory)
+          → perform_local h.memory o choice skipped ≡ done (answer, memory)
+          → At this goal
+              (frames_after (at_builtin (on_memory o) next this.site.callers) scope.frames)
+              (next answer)
+              (record {
+                memory = memory;
+                touched = touched_after (plain_access o answer) h.touched;
+              })
+              pc cpu)
+      → At this goal scope.frames (node (op (inl (on_memory o)) next)) h pc cpu
+  memory_step {scope} h o next choice local possible rest cur thread mem frames touched current at =
+      let now : cur.thread ≡ at_builtin (on_memory o) next this.site.callers =
+        rw (root-node (op (inl (on_memory o)) next)) at thread in
+      by_memory now choice (rw mem local) (rw mem possible) λ skipped answer memory went.
+        rest skipped answer memory (rw mem at went) _ refl refl (rw (now, frames)) (rw touched)
+          current at
+
+  mod _ {scope : Scope this} {goal : GoalArm64 this} {locals : Locals} {pc : ℕ}
+      (cur : State machine) (ready : Ready this scope locals cur.memory cur.cpu)
+      (wf : IsWellFormed this.host.setting cur.memory cur.cpu.bytes) (address : ℕ)
+      (next : Pointer → Computation) (frames : frames_after cur.thread cur.frames ≡ scope.frames)
+      (at : cur.cpu.registers.pc ≡ pc)
+      (rest : (memory : Memory) (cpu : Cpu Registers) (provenance : Provenance)
+        → Ready this scope locals memory cpu
+        → IsWellFormed this.host.setting memory cpu.bytes
+        → IsPublic (Described this) memory provenance
+        → At this goal scope.frames
+            (next (record { address = address; provenance = provenance }))
+            (record { memory = memory; touched = [] })
+            pc cpu) where
+    synchronized : (later : State machine) (provenance : Provenance)
+        → Synchronizes machine this.host.setting cur later
+        → IsPublic (Described this) later.memory provenance
+        → Reaches machine this.host.setting goal (
+            after_step machine this.host.setting later
+              (resumed
+                (next (record { address = address; provenance = provenance }))
+                this.site.callers)
+              later.memory)
+    synchronized _ provenance (synchronizes {memory} {bytes} become _ agree valid) public =
+        let old = ready.frame.is_laid_out.in_frame in
+        let update =
+          frame_after_others old (Described this) (callers_stay_private old wf) become
+            (λ _ _ _. refl) agree in
+        let cpu : Cpu Registers = record cur.cpu { bytes = bytes } in
+        let now : Ready this scope locals memory cpu = record {
+          registers = record {
+            words = ready.registers.words;
+            sp = ready.registers.sp;
+            fp = ready.registers.fp;
+            saved_gpr = ready.registers.saved_gpr;
+            saved_simd = ready.registers.saved_simd;
+            tpidrro = ready.registers.tpidrro;
+          };
+          frame =
+              refreshed this ready.frame (record { keeps = become.same_addresses }) update
+                λ a own.
+                  become.same_private_bytes a refl
+                    (is_unreachable this {scope = scope} old wf a (inr own));
+        } in
+        rest memory cpu provenance now valid.0 public _ refl refl frames refl refl at
+
+  mod _ {scope : Scope this} {goal : GoalArm64 this} {locals : Locals} {pc : ℕ} {target : Local}
+      {home : Home} (listed : this.prepared.plan.home target ≡ some home) {command : Command}
+      (rest : Flow → Computation)
+      (next : (changed : Locals) (later : Heap) (s : Cpu Registers)
+        → IsOwed this scope command changed later s
+        → At this goal scope.frames (rest (normally changed)) later pc s) where
+    abbrev caller : Pointer → Computation
+    caller p = or_fault (some (ptr p)) >>= λ v.
+        finish_with this.prepared.context (local_types this.prepared.f) locals target v >>= rest
+
+    pub save_pointer : (h : Heap) (cpu : Cpu Registers) (p : Pointer) (word : Word)
+        → Ready this scope locals h.memory cpu
+        → IsWellFormed this.host.setting h.memory cpu.bytes
+        → IsPublic (Described this) h.memory p.provenance
+        → set (object_of home) (of_word word) ≡ some command
+        → CanCompute
+            (the_frame this)
+            (RattleMiniArm64Proof.Invariant.rights_in this h)
+            cpu.bytes word
+        → value_of (the_frame this) cpu.bytes word % 2 ^ 64 ≡ p.address % 2 ^ 64
+        → At this goal scope.frames (caller p) h pc cpu
+    save_pointer h cpu p word ready wf public compiled can same =
+        rw
+          (pure-bind (ptr p) λ v.
+            finish_with this.prepared.context (local_types this.prepared.f) locals target v
+            >>= rest)
+          (finish this scope goal h pc cpu locals target home listed command rest ready wf
+            (λ changed. next changed h cpu) (ptr p)
+            (set_local this {h = h} ready wf target home listed command (ptr p) (of_word word)
+              (pos p.address) compiled refl public
+              (gives_word (scene this {h = h} ready wf) 8 word p.address can (omega only same))))
+
+    statics : (id : StaticId) (offset : ℕ)
+        → this.host.places (static_item id) ≡ some offset
+        → this.host.setting.image.static_address id ≡ image_base + offset
+        → set (object_of home) (of_word (address_of (static_item id))) ≡ some command
+        → (h : Heap) (cpu : Cpu Registers) → Ready this scope locals h.memory cpu
+        → IsWellFormed this.host.setting h.memory cpu.bytes
+        → At this goal scope.frames (node (op (inl (on_memory (find_static id))) caller)) h pc cpu
+    unfolding CanCompute value_of
+    statics id offset located linked compiled h cpu ready wf =
+        memory_step {scope = scope} h (find_static id) caller tt tt
+          (λ _. static_is_possible id h.memory)
+          λ _ p later gives.
+            let (address, public, same) =
+              static_answer (Described this) id h.memory p later wf gives in
+            rw same (
+              save_pointer h cpu p (address_of (static_item id)) ready wf public compiled tt
+                (rw located (ap (λ a. a % 2 ^ 64) (sym (address ∙ linked)))))
+
+    thread_address : (id : StaticId) (offset : ℕ) (layout : Layout)
+        → this.host.places (local_item id) ≡ some offset
+        → this.host.setting.image.thread_local_offset id layout.size layout.align
+          ≡ some (image_base + offset)
+        → set (object_of home) (of_word (binary add thread_pointer (address_of (local_item id))))
+          ≡ some command
+        → (h : Heap) (cpu : Cpu Registers) → Ready this scope locals h.memory cpu
+        → At this goal scope.frames
+            (node (op (inl (on_world (find_thread_local id layout.size layout.align))) caller))
+            h pc cpu
+    unfolding CanCompute value_of
+    thread_address id offset layout located linked compiled h cpu ready cur thread mem frames
+          touched current at =
+        assumes λ valid.
+          let lookup = on_world (find_thread_local id layout.size layout.align) in
+          let here : cur.thread ≡ at_builtin lookup caller this.site.callers =
+            rw (root-node (op (inl lookup) caller)) at thread in
+          let address = (this.host.setting.thread_pointer + (image_base + offset)) % 2 ^ 64 in
+          let current_frame : Ready this scope locals cur.memory cur.cpu =
+            rw (mem, current) ready in
+          let found : Finds this.host.setting cur.thread address
+              (λ p. resumed (caller p) this.site.callers) =
+            rw here (finds_thread_local linked) in
+          by_finding found current_frame.frame.is_laid_out.in_frame.agree (
+            synchronized cur current_frame valid.0 address caller (rw here frames) (rw current at)
+              λ memory later provenance still well_formed public.
+                let heap : Heap = record { memory = memory; touched = [] } in
+                let pointer : Pointer = record { address = address; provenance = provenance } in
+                save_pointer heap later pointer
+                  (binary add thread_pointer (address_of (local_item id))) still well_formed public
+                  compiled (tt, tt, tt)
+                  (rw located (omega only this.is_entry.is_call.passes.has_thread_pointer)))
+
+    thread_action : (id : StaticId) (offset : ℕ)
+        → is_some this.links.thread_locals ≡ true
+        → this.host.places (local_item id) ≡ some offset
+        → set (object_of home) (of_word (binary add thread_pointer (address_of (local_item id))))
+          ≡ some command
+        → (h : Heap) (cpu : Cpu Registers) → Ready this scope locals h.memory cpu
+        → (action : Option Action)
+        → evaluate_mir this.prepared.context locals (thread_local_pointer id) ≡ action
+        → At this goal scope.frames
+            (run_action action >>= λ v.
+              finish_with this.prepared.context (local_types this.prepared.f) locals target v
+              >>= rest)
+            h pc cpu
+    thread_action _ _ _ _ _ h cpu _ none _ = rw (fault-bind _) (faulted this scope goal h pc cpu)
+    thread_action id offset available located compiled h cpu ready (some act) has =
+        let (links, _) = some_found this.links.thread_locals available in
+        let d = this.prepared.context.declarations in
+        let declared = d.thread_locals id in
+        let (item, chosen, more) =
+          bind_found (cond d.target.has_thread_locals declared none) _ has in
+        let exists = (cond_found d.target.has_thread_locals declared chosen).1 in
+        let request = λ (it : Layout).
+          performs (on_world (find_thread_local id it.size it.align)) λ p. some (ptr p) in
+        let (env, instantiated, rest_of) =
+          bind_found (instantiate d (record { parameter_count = 0; terms = item.terms }) [])
+            (λ args.
+              bind (type_layout (record this.prepared.context { environment = args }) item.type)
+                request)
+            more in
+        let (layout, typed, operation) =
+          bind_found (type_layout (record this.prepared.context { environment = env }) item.type)
+            request rest_of in
+        let valid = local_layout d id item env layout exists instantiated typed in
+        let linked =
+          links id offset layout located (rw (← this.prepared.same_declarations) valid) in
+        let cont = finish_with this.prepared.context (local_types this.prepared.f) locals target in
+        rw (← some-injective _ act operation,
+            node-bind
+              (op (inl (on_world (find_thread_local id layout.size layout.align)))
+                λ p. or_fault (some (ptr p)))
+              λ v. cont v >>= rest)
+          (thread_address id offset layout located linked compiled h cpu ready)
+
+  pub function_runs :
+      (scope : Scope this) (target : Local) (id : ℕ) (types : List GenericArg) (command : Command)
+      → simple this.prepared.context this.prepared.plan this.host.places
+          (assign target (function_pointer (function id types)))
+        ≡ some command
+      → IsDoneBy this scope (assign target (function_pointer (function id types))) command
+  unfolding evaluate callee_pointer descriptor item_address plus CanCompute value_of
+  function_runs scope target id types command compiled goal locals h pc cpu rest ready next cur
+        thread mem frames touched current at =
+      assumes λ valid.
+        let c = this.prepared.context in
+        let plan = this.prepared.plan in
+        let places = this.host.places in
+        let name = function id types in
+        let (home, listed, code) = selection this target (function_pointer name) command compiled in
+        let (word, where_at, sets) = bind_found (callee_pointer c plan places name) _ code in
+        let (callee, found, made) = bind_found (known_callee c plan places name) _ where_at in
+        let item = descriptor_item callee in
+        let (start, located, same) = bind_found (item_address c plan places item) _ made in
+        let (offset, position, first) = bind_found (places item) _ located in
+        let address = image_base + offset + 8 in
+        let prov = λ (origin : ℕ). to_function origin callee in
+        let p : Pointer = record { address = address; provenance = prov address } in
+        let bounds = this.host.places_fit item offset position in
+        let arity = nonzero_addresses c.declarations.target in
+        let pick : Choice arity = (address - 1,
+          subst⁻¹ (λ t. address - 1 < suc (address_space t - 2)) (on_arm64 this)
+            (omega only bounds)) in
+        let cont = finish_with c (local_types this.prepared.f) locals target in
+        let follow =
+          λ (i : Choice arity). or_fault (some (pointer_to prov i.0)) >>= λ v. cont v >>= rest in
+        let selected = same_function c locals id types ∙ found in
+        let before : cur.thread ≡ at_node (choose arity follow) this.site.callers =
+          rw (selected, bind_assoc _ cont rest, node-bind _ λ v. cont v >>= rest,
+              root-node (choose arity follow))
+            at thread in
+        let after = resumed (follow pick) this.site.callers in
+        let step : ThreadStep (program_in this.host.setting) cur.thread after =
+          subst⁻¹ (λ it. ThreadStep (program_in this.host.setting) it after) before
+            (chooses arity follow this.site.callers pick) in
+        let wf : IsWellFormed this.host.setting h.memory cpu.bytes = rw (mem, current) at valid.0 in
+        let saved =
+          save_pointer {scope = scope} {goal = goal} {locals = locals} {pc = pc} listed
+            {command = command} rest next h cpu p (plus (address_of item) 8) ready wf
+            (image_base + offset, (offset, position, refl), refl)
+            (rw (← some-injective _ word same, ← some-injective _ start first) at sets) (tt, tt, tt)
+            (rw position (omega only bounds)) in
+        let chosen : address - 1 + 1 ≡ address = omega only in
+        by_step step (
+          saved _ (rw chosen) mem (ap (λ t. frames_after t cur.frames) before ∙ frames) touched
+            current at)
+
+  pub table_runs : (scope : Scope this) (target : Local) (id : ℕ) (command : Command)
+      → simple this.prepared.context this.prepared.plan this.host.places
+          (assign target (table_pointer id))
+        ≡ some command
+      → IsDoneBy this scope (assign target (table_pointer id)) command
+  unfolding evaluate table item_address CanCompute value_of
+  table_runs scope target id command compiled goal locals h pc cpu rest ready next cur thread mem
+        frames touched current at =
+      assumes λ valid.
+        let c = this.prepared.context in
+        let plan = this.prepared.plan in
+        let places = this.host.places in
+        let (home, listed, code) = selection this target (table_pointer id) command compiled in
+        let (word, where_at, sets) = bind_found (table c plan places (known id)) _ code in
+        let (witness, found, made) = bind_found (lookup c.environment id) _ where_at in
+        let item = table_item witness in
+        let (offset, position, same) = bind_found (places item) _ made in
+        let address = image_base + offset in
+        let prov = λ (origin : ℕ). to_table origin witness in
+        let p : Pointer = record { address = address; provenance = prov address } in
+        let bounds = this.host.places_fit item offset position in
+        let arity = nonzero_addresses c.declarations.target in
+        let pick : Choice arity = (address - 1,
+          subst⁻¹ (λ t. address - 1 < suc (address_space t - 2)) (on_arm64 this)
+            (omega only bounds)) in
+        let cont = finish_with c (local_types this.prepared.f) locals target in
+        let follow =
+          λ (i : Choice arity). or_fault (some (pointer_to prov i.0)) >>= λ v. cont v >>= rest in
+        let selected = found in
+        let before : cur.thread ≡ at_node (choose arity follow) this.site.callers =
+          rw (selected, bind_assoc _ cont rest, node-bind _ λ v. cont v >>= rest,
+              root-node (choose arity follow))
+            at thread in
+        let after = resumed (follow pick) this.site.callers in
+        let step : ThreadStep (program_in this.host.setting) cur.thread after =
+          subst⁻¹ (λ it. ThreadStep (program_in this.host.setting) it after) before
+            (chooses arity follow this.site.callers pick) in
+        let wf : IsWellFormed this.host.setting h.memory cpu.bytes = rw (mem, current) at valid.0 in
+        let saved =
+          save_pointer {scope = scope} {goal = goal} {locals = locals} {pc = pc} listed
+            {command = command} rest next h cpu p (address_of item) ready wf
+            (offset, position, refl) (rw (← some-injective _ word same) at sets) tt
+            (rw position (omega only bounds)) in
+        let chosen : address - 1 + 1 ≡ address = omega only this.links.base_positive in
+        by_step step (
+          saved _ (rw chosen) mem (ap (λ t. frames_after t cur.frames) before ∙ frames) touched
+            current at)
+
+  pub static_runs : (scope : Scope this) (target : Local) (id : StaticId) (command : Command)
+      → is_some this.links.statics ≡ true
+      → simple this.prepared.context this.prepared.plan this.host.places
+          (assign target (static_pointer id))
+        ≡ some command
+      → IsDoneBy this scope (assign target (static_pointer id)) command
+  unfolding evaluate item_address
+  static_runs scope target id command available compiled goal locals h pc cpu rest ready next cur
+        thread mem frames touched current at =
+      assumes λ valid.
+        let (links, _) = some_found this.links.statics available in
+        let (home, listed, code) = selection this target (static_pointer id) command compiled in
+        let (word, where_at, sets) =
+          bind_found
+            (item_address this.prepared.context this.prepared.plan this.host.places
+              (static_item id))
+            _ code in
+        let (offset, located, same) = bind_found (this.host.places (static_item id)) _ where_at in
+        let wf : IsWellFormed this.host.setting h.memory cpu.bytes = rw (mem, current) at valid.0 in
+        let cont = finish_with this.prepared.context (local_types this.prepared.f) locals target in
+        let run =
+          statics {scope = scope} {goal = goal} {locals = locals} {pc = pc} listed
+            {command = command} rest next id offset located (links id offset located)
+            (rw (← some-injective _ _ same) at sets) h cpu ready wf in
+        run cur
+          (rw (bind_assoc _ cont rest,
+              node-bind (op (inl (on_memory (find_static id))) λ p. or_fault (some (ptr p)))
+                λ v. cont v >>= rest)
+            at thread)
+          mem frames touched current at
+
+  pub thread_local_runs : (scope : Scope this) (target : Local) (id : StaticId) (command : Command)
+      → is_some this.links.thread_locals ≡ true
+      → simple this.prepared.context this.prepared.plan this.host.places
+          (assign target (thread_local_pointer id))
+        ≡ some command
+      → IsDoneBy this scope (assign target (thread_local_pointer id)) command
+  unfolding evaluate item_address
+  thread_local_runs scope target id command available compiled goal locals h pc cpu rest ready
+        next =
+      let (home, listed, code) = selection this target (thread_local_pointer id) command compiled in
+      let (word, where_at, sets) =
+        bind_found
+          (item_address this.prepared.context this.prepared.plan this.host.places (local_item id)) _
+          code in
+      let (offset, located, same) = bind_found (this.host.places (local_item id)) _ where_at in
+      let cont = finish_with this.prepared.context (local_types this.prepared.f) locals target in
+      let action = evaluate_mir this.prepared.context locals (thread_local_pointer id) in
+      rw (bind_assoc (run_action action) cont rest) (
+        thread_action {scope = scope} {locals = locals} listed rest next id offset available located
+          (rw (← some-injective _ _ same) at sets) h cpu ready action refl)
+
+  -- Finding exposed provenance synchronizes memory. Re-read the numeric operand
+  -- from the preserved frame, then store the pointer with the provenance MIR chose.
+  pub exposed_runs : (scope : Scope this) (target : Local) (a : Operand) (command : Command)
+      → simple this.prepared.context this.prepared.plan this.host.places
+          (assign target (intrinsic with_exposed_provenance [ a ]))
+        ≡ some command
+      → IsDoneBy this scope (assign target (intrinsic with_exposed_provenance [ a ])) command
+  unfolding evaluate run_intrinsic Operands.read Operands.local
+  exposed_runs scope target a command compiled goal locals h pc cpu rest ready next =
+      let c = this.prepared.context in
+      let rv = intrinsic with_exposed_provenance [ a ] in
+      let (home, listed, code) = selection this target rv command compiled in
+      let (number, got, sets) =
+        bind_found (Operands.read c this.prepared.plan this.host.places a) _ code in
+      let same : Operands.read (ctx_as_x86 c) this.prepared.plan this.host.places a ≡ some number =
+        subst⁻¹ (λ d. Operands.read d this.prepared.plan this.host.places a ≡ some number)
+          (ctx_as_arm64_eq c (on_arm64 this)) got in
+      let cont = finish_with c (local_types this.prepared.f) locals target in
+      let proceed = λ (address : ℕ) (has : Mir.read c locals a ≡ some (usize_value c address)).
+        prove_address home listed number same sets address has in
+      rw (bind_assoc (run_action (evaluate_mir c locals rv)) cont rest) (
+        by_option (Mir.read c locals a)
+          (λ missing. rw (missing, fault-bind _) (faulted this scope goal h pc cpu))
+          λ value found.
+            by_option (as_usize c value)
+              (λ bad. rw (found, bad, fault-bind _) (faulted this scope goal h pc cpu))
+              λ address ok.
+                rw (found, ok,
+                    node-bind
+                      (op (inl (on_memory (find_exposed address))) λ p. or_fault (some (ptr p)))
+                      λ v. cont v >>= rest)
+                  (proceed address (found ∙ ap some (number_value _ value address ok))))
+    where
+      c : Context
+      c = this.prepared.context
+
+      cont : RattleLanguage.Value.Value → Tree (Op ⊕ Call) Flow
+      cont = finish_with c (local_types this.prepared.f) locals target
+
+      after : Pointer → Computation
+      after = λ (p : Pointer). or_fault (some (ptr p)) >>= λ v. cont v >>= rest
+
+      prove_address : (home : Home)
+          → this.prepared.plan.home target ≡ some home
+          → (number : Number)
+          → Operands.read (ctx_as_x86 c) this.prepared.plan this.host.places a ≡ some number
+          → set (object_of home) number ≡ some command
+          → (address : ℕ) → Mir.read c locals a ≡ some (usize_value c address)
+          → At this goal scope.frames
+              (node (op (inl (on_memory (find_exposed address))) after))
+              h pc cpu
+      prove_address home listed number got sets address has cur thread mem frames touched current
+            at =
+          assumes λ valid.
+            let lookup = on_memory (find_exposed address) in
+            let here : cur.thread ≡ at_builtin lookup after this.site.callers =
+              rw (root-node (op (inl lookup) after)) at thread in
+            let now : Ready this scope locals cur.memory cur.cpu = rw (mem, current) ready in
+            let found : Finds this.host.setting cur.thread address
+                (λ p. resumed (after p) this.site.callers) =
+              rw here finds_exposed in
+            by_finding found now.frame.is_laid_out.in_frame.agree (
+              synchronized {goal = goal} {pc = pc} cur now valid.0 address after (rw here frames)
+                (rw current at)
+                λ memory later provenance still wf public.
+                  let heap : Heap = record { memory = memory; touched = [] } in
+                  let value = ptr (record { address = address; provenance = provenance }) in
+                  let read = read_as_x86 c (on_arm64 this) locals a ∙ has in
+                  let denotes =
+                    ((reads this {h = heap} still wf).number a number (usize_value c address)
+                      (pos address) got read refl).0 in
+                  rw (pure-bind value λ v. cont v >>= rest) (
+                    finish this scope goal heap pc later locals target home listed command rest
+                      still wf (λ changed. next changed heap later) value
+                      (set_local this {h = heap} still wf target home listed command value number
+                        (pos address) sets refl public
+                        (gives_of_denotes (scene this {h = heap} still wf) number value _ refl
+                          denotes))))
+
+  abbrev exposing : Memory → BlockId → Option Block → Memory
+  exposing memory id found = elim found [
+    | some it ↦ set_block memory id (record it { exposed = true })
+    | none ↦ memory
+  ]
+
+  after_exposing : {scope : Scope this} {locals : Locals} {memory : Memory} {bytes : ℕ → ℕ}
+      → IsFrame this scope locals memory bytes
+      → (found : Option BlockId)
+      → ((id : BlockId) → found ≡ some id → block_is is_real memory id ≡ true)
+      → IsFrame this scope locals (mark_exposed found memory) bytes
+  after_exposing frame none _ = frame
+  after_exposing {scope} {locals} {memory} {bytes} frame (some id) is_shared =
+      let setting = this.host.setting in
+      let in_frame = frame.is_laid_out.in_frame in
+      let (old, has_old, is_really) = block_found is_real memory id (is_shared id refl) in
+      let new = record old { exposed = true } in
+      let changes = set_changes memory id old new has_old in
+      let grows = change_grows {setting = setting} changes λ it found.
+        let same : old ≡ it = cc only (has_old, found) in
+        (ap (λ (b : Block). b.kind) same, ap (λ (b : Block). b.addresses) same) in
+      let same_view : own_view setting (some new) ≡ own_view setting (some old) =
+        let view = λ (it : Block) (b : Bool).
+          only_if (old.live && is_own setting old)
+            (cond b (record old { contents = λ _. uninit; exposed = false }) it) in
+        ap (view new) is_really ∙ sym (ap (view old) is_really) in
+      subst⁻¹ (λ it. IsFrame this scope locals (exposing memory id it) bytes) has_old
+        (refreshed this frame grows
+          (after_change in_frame scope.blocks bytes changes grows
+            (change_agrees changes (Described this) bytes bytes grows in_frame.agree
+              (λ address. in_frame.agree id old address has_old) λ _ _ _ _ _ _. refl)
+            (λ _ _ _. refl) (λ _ _. refl)
+            (same_view ∙ ap (own_view setting) (sym has_old) ∙ in_frame.blocks id)
+            (in_frame.are_new id))
+          λ _ _. refl)
+
+  pub expose_runs : (scope : Scope this) (target : Local) (a : Operand) (command : Command)
+      → simple this.prepared.context this.prepared.plan this.host.places
+          (assign target (intrinsic expose_provenance [ a ]))
+        ≡ some command
+      → IsDoneBy this scope (assign target (intrinsic expose_provenance [ a ])) command
+  unfolding evaluate run_intrinsic Operands.read Operands.local
+  expose_runs scope target a command compiled goal locals h pc cpu rest ready next =
+      rw
+        (bind_assoc (run_action (evaluate_mir c locals (intrinsic expose_provenance [ a ]))) cont
+          rest)
+        (by_option (Mir.read c locals a)
+          (λ missing. rw (missing, fault-bind _) (faulted this scope goal h pc cpu))
+          λ value found. rw found (given value found))
+    where
+      c : Context
+      c = this.prepared.context
+
+      cont : Value → Tree (Op ⊕ Call) Flow
+      cont = finish_with c (local_types this.prepared.f) locals target
+
+      given : (v : Value)
+          → Mir.read c locals a ≡ some v
+          → At this goal scope.frames
+              (run_action (intrinsic_action c expose_provenance [ v ]) >>= λ v. cont v >>= rest)
+              h pc cpu
+      given (ptr p) read = λ cur thread mem frames touched current at. assumes λ valid.
+          let (home, listed, code) =
+            selection this target (intrinsic expose_provenance [ a ]) command compiled in
+          let (number, got, sets) =
+            bind_found (Operands.read c this.prepared.plan this.host.places a) _ code in
+          let same : Operands.read (ctx_as_x86 c) this.prepared.plan this.host.places a
+              ≡ some number =
+            subst⁻¹ (λ d. Operands.read d this.prepared.plan this.host.places a ≡ some number)
+              (ctx_as_arm64_eq c (on_arm64 this)) got in
+          let wf : IsWellFormed this.host.setting h.memory cpu.bytes =
+            rw (mem, current) at valid.0 in
+          let has = read_as_x86 c (on_arm64 this) locals a ∙ read in
+          let public =
+            ((reads this {h = h} ready wf).number a number (ptr p) _ same has refl).1.0 in
+          let shared = public_is_shared (Described this) h.memory p public in
+          let answer = usize_value c p.address in
+          let caller = λ (v : Value). cont v >>= rest in
+          let resume = λ (_ : Unit {0}). or_fault (some answer) >>= caller in
+          let later : Heap = record h { memory = mark_exposed (block_id p) h.memory } in
+          let now : Ready this scope locals later.memory cpu = record {
+            registers = ready.registers;
+            frame = after_exposing ready.frame (block_id p) shared;
+          } in
+          let finish_it : At this goal scope.frames (caller (int u64 (pos p.address))) later pc
+              cpu =
+            λ st th m fr touch same_cpu loc. assumes λ ok.
+              let good : IsWellFormed this.host.setting later.memory cpu.bytes =
+                rw (m, same_cpu) at ok.0 in
+              let denotes =
+                ((reads this {h = later} now good).number a number (ptr p) _ same has refl).0 in
+              let value = int u64 (pos p.address) in
+              finish this scope goal later pc cpu locals target home listed command rest now good
+                (λ changed. next changed later cpu) value
+                (set_local this {h = later} now good target home listed command value number
+                  (pos p.address) sets refl tt
+                  (gives_of_denotes (scene this {h = later} now good) number value _ refl denotes))
+                st th m fr touch same_cpu loc in
+          let numeric = ap (λ chip. int (unsigned_word chip) (pos p.address)) (on_arm64 this) in
+          memory_step {scope = scope} {goal = goal} {pc = pc} {cpu = cpu} h (expose p) resume tt
+            shared (λ _ wrong. absurd (cc only wrong))
+            (λ _ _ memory gives.
+              subst
+                (λ (pair : Unit {0} × Memory).
+                  At this goal scope.frames (resume pair.0) (record h { memory = pair.1 }) pc cpu)
+                (from_done _ _ gives) (rw (pure-bind answer caller, numeric) finish_it))
+            cur (rw (node-bind _ caller) at thread) mem frames touched current at
+      given _ _ = rw (fault-bind _) (faulted this scope goal h pc cpu)

@@ -11,7 +11,8 @@ from RattleLemmas.Lists use flat_map
 from RattleLemmas.Proofs.Quantifiers use
     Contains-append_left, Contains-append_right, Contains-cons, Contains-head
 from RattleLemmas.Quantifiers use Contains
-from RattleMini.Item use Item, function_item, local_item, routine_item, static_item
+from RattleMini.Item use
+    Item, descriptor_item, function_item, local_item, routine_item, static_item, table_item
 from RattleMini.Linker.Directory use
     Batch, Batches, Entries, Entry, Hints, batch, batches_before, compare_items, compare_symbols,
     entries_before, entries_of, entry, entry_for, hash, is_listed, look_up, no_entries, places,
@@ -169,6 +170,8 @@ mod _ (hints : Hints) where
   sections_are_covered : (item : Item)
       → AreCovered (λ key _. key) (hash item) (all_entries hints) (sections_for hints item)
   sections_are_covered (function_item _) = (covers.1, tt)
+  sections_are_covered (descriptor_item _) = (covers.2, (covers.1, tt))
+  sections_are_covered (table_item _) = (covers.2, (covers.0, (covers.3, (covers.1, tt))))
   sections_are_covered (local_item _) = (covers.4, tt)
   sections_are_covered (routine_item _) = (covers.1, (covers.3, tt))
   sections_are_covered _ = (covers.2, (covers.0, (covers.3, tt)))

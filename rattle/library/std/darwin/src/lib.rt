@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Bootstrap file I/O for the Darwin host. System calls return negative errno.
+#![targets("aarch64-macos")]
+
+pub mod fs;
+pub mod io;
+
+const INTERRUPTED: isize = -4;
+const IO_ERROR: isize = -5;
+
+mod host {
+    pub use os::{close, open_read, read, write};
+}

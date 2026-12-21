@@ -1,0 +1,248 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The two synchronizations surrounding a single ARM64 atomic instruction.
+from Rattle.x64_refinement.specs.Convention use Holds, word_bytes
+from Prim.Native.Nat use ℕ
+from RattleArm64.Processor use arm64
+from RattleArm64.Step use Registers
+from RattleArm64.Syntax use AtomicSize, atomic_size_bytes
+from RattleDenotation.Denotation use Flow, normally, or_fault, write
+from RattleDenotation.Expressions use Locals
+from RattleFunction.Agreement use Encodes, IsWellFormed, is_private
+from RattleFunction.Frames use frames_after
+from RattleFunction.Operations use HasFaulted, IsAtomic, perform_atomic, resumed
+from RattleFunction.Processor use Access, Cpu, atomic
+from RattleFunction.Proofs.Frame use Grows, callers_stay_private, frame_after_others, stays_encoded
+from RattleFunction.Simulation use State, Synchronizes, after_instruction, after_step, synchronizes
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.Options use bind
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Syntax use Local, local_types
+from RattleLanguage.Value use Value
+from RattleMachine.Thread use Computation, Thread
+from RattleMemory.Memory use Memory
+from RattleMemory.Result use done
+from RattleMini.Frames use Home
+from RattleMiniArm64.A64 use r_acc
+from RattleMiniArm64Proof.AtomicMemory use Observed
+from RattleMiniArm64Proof.Atomics use Matches, Operation, Returned, result, rights
+from RattleMiniArm64Proof.Calling use caller_for
+from RattleMiniArm64Proof.Host use mini_abi
+from RattleMiniArm64Proof.Invariant use
+    Activation, Described, GoalArm64, HasRegisters, IsFrame, Ready, Scope, is_unreachable
+from RattleMiniArm64Proof.Simple use on_arm64, refreshed
+from RattleMiniArm64Proof.TargetBridge use as_x86, holds_as_x86
+from RattleMiniProof.Control.Atomics.Spelling use Spells
+from RattleMiniProof.Control.Passing use FitsWord, same_kind
+from RattleMiniProof.Objects.Typing use is_of_type
+from RattleTrees.Node use fault
+from RattleTrees.Proofs.Tree use fault-bind, pure-bind, root-node
+from RattleTrees.Tree use ◌>>=◌
+from native.List use get_elem?
+from std.List use []
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some, some-injective
+from std.Path use refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+mod _ {image_base : ℕ} (this : Activation image_base) where
+  abbrev machine : RattleFunction.Processor.Processor
+  machine = arm64 (mini_abi image_base this.host.places)
+
+  registers_after : (cpu : Cpu Registers) (sz : AtomicSize) (op : Operation)
+      → HasRegisters this cpu
+      → HasRegisters this (result cpu sz op)
+  registers_after cpu sz op regs = record {
+    words = (λ i lo. grind_qf only (regs.words.0 i lo), regs.words.1);
+    sp = regs.sp;
+    fp = regs.fp;
+    saved_gpr = λ i lo hi. grind_qf only (lo, regs.saved_gpr i lo hi);
+    saved_simd = regs.saved_simd;
+    tpidrro = regs.tpidrro;
+  }
+
+  mod _ (scope : Scope this) (locals : Locals) (cur : State machine)
+      (ready : Ready this scope locals cur.memory cur.cpu)
+      (wf : IsWellFormed this.host.setting cur.memory cur.cpu.bytes) where
+    -- The first synchronization may change the shared bytes. The second
+    -- follows a store, which preserves the set of private addresses.
+    refresh : (mid later : State machine)
+        → IsFrame this scope locals mid.memory mid.cpu.bytes
+        → HasRegisters this mid.cpu
+        → ((a : ℕ)
+            → is_private this.host.setting mid.memory a ≡ is_private this.host.setting cur.memory a)
+        → Synchronizes machine this.host.setting mid later
+        → Ready this scope locals later.memory later.cpu
+    refresh mid _ frame regs private (synchronizes {memory} {bytes} become _ agree valid) =
+        let old = ready.frame.is_laid_out.in_frame in
+        let update =
+          frame_after_others frame.is_laid_out.in_frame (Described this)
+            (λ a hi caller. private a ∙ callers_stay_private old wf a hi caller) become
+            (λ _ _ _. refl) agree in
+        record {
+          registers = record {
+            words = regs.words;
+            sp = regs.sp;
+            fp = regs.fp;
+            saved_gpr = regs.saved_gpr;
+            saved_simd = regs.saved_simd;
+            tpidrro = regs.tpidrro;
+          };
+          frame =
+              refreshed this frame (record { keeps = become.same_addresses }) update
+                λ a own.
+                  become.same_private_bytes a refl
+                    (private a ∙ is_unreachable this {scope = scope} old wf a (inr own));
+        }
+
+  mod _ (scope : Scope this) (locals : Locals) (cur : State machine)
+      (ready : Ready this scope locals cur.memory cur.cpu)
+      (wf : IsWellFormed this.host.setting cur.memory cur.cpu.bytes) where
+    mod _ (op : Operation) (sz : AtomicSize) (access : Access) (target : Local) (home : Home)
+        (rest : Flow → Computation) (goal : GoalArm64 this) (next : Bytes → Computation) where
+      abbrev setting : RattleFunction.Processor.Setting
+      setting = this.host.setting
+
+      abbrev Answer : State machine → Type 0
+      Answer after =
+          HasFaulted after.thread
+          ⊎ Returned this op sz access scope locals target home rest goal cur after
+
+      pub match_access :
+          rights cur.cpu sz op ≡ atomic access
+          → IsAtomic setting cur.memory cur.thread access
+          → frames_after cur.thread cur.frames ≡ scope.frames
+          → ((before : State machine) (thread : Thread) (memory : Memory)
+              → before.thread ≡ cur.thread
+              → before.cpu.registers ≡ cur.cpu.registers
+              → Grows setting cur.memory before.memory
+              → Ready this scope locals before.memory before.cpu
+              → IsWellFormed setting before.memory before.cpu.bytes
+              → perform_atomic before.thread before.memory ≡ done (thread, memory)
+              → Observed this scope locals before.memory before.cpu sz op next thread memory)
+          → ((after : State machine) (old : Bytes)
+              → after.thread ≡ resumed (next old) this.site.callers
+              → after.frames ≡ scope.frames
+              → Ready this scope locals after.memory after.cpu
+              → Spells
+                  (Encodes (Described this) after.memory)
+                  (atomic_size_bytes sz)
+                  old
+                  (after.cpu.registers.x r_acc)
+              → Answer after)
+          → Matches this op sz access scope locals target home rest goal cur
+      match_access allowed one frames observed answer = record {
+        allowed = allowed;
+        one = one;
+        changes = λ before thread memory sync performed.
+            let (aligned, frame, _, _, _, _) = run before thread memory sync performed in
+            (aligned, frame.is_laid_out.in_frame.agree);
+        gives = conclude;
+      }
+        where
+          run : (before : State machine) (thread : Thread) (memory : Memory)
+              → Synchronizes machine setting cur before
+              → perform_atomic before.thread before.memory ≡ done (thread, memory)
+              → Observed this scope locals before.memory before.cpu sz op next thread memory
+          run _ thread memory
+                (synchronizes {memory = m} {bytes} {tables} become grows agree valid) =
+              observed (record cur { memory = m; cpu.bytes = bytes; tables = tables; touched = [] })
+                thread memory refl refl (record { keeps = become.same_addresses })
+                (refresh scope locals cur ready wf cur _ ready.frame ready.registers (λ _. refl)
+                  (synchronizes become grows agree valid))
+                valid.0
+
+          conclude : (before after : State machine) (thread : Thread) (memory : Memory)
+              → Synchronizes machine setting cur before
+              → perform_atomic before.thread before.memory ≡ done (thread, memory)
+              → Synchronizes machine setting
+                  (after_instruction machine setting
+                    (after_step machine setting before thread memory)
+                    (result before.cpu sz op))
+                  after
+              → Answer after
+          conclude _ _ thread memory
+                (synchronizes {memory = m} {bytes} {tables = t} become grows agree valid) performed
+                (synchronizes {memory = final} {bytes = b} {tables = last_tables} more tables same
+                  good) =
+              let before = record cur { memory = m; cpu.bytes = bytes; tables = t; touched = [] } in
+              let sync : Synchronizes machine setting cur before =
+                synchronizes become grows agree valid in
+              let first =
+                refresh scope locals cur ready wf cur _ ready.frame ready.registers (λ _. refl)
+                  sync in
+              let (_, frame, private, old, is_old, spells) = run _ thread memory sync performed in
+              let mid =
+                after_instruction machine setting (after_step machine setting before thread memory)
+                  (result before.cpu sz op) in
+              let after = record mid {
+                memory = final;
+                cpu.bytes = b;
+                tables = last_tables;
+                touched = [];
+              } in
+              let regs = registers_after before.cpu sz op first.registers in
+              let last =
+                refresh scope locals before first valid.0 mid after frame regs private
+                  (synchronizes more tables same good) in
+              answer after old is_old frames last λ i hi.
+                stays_encoded {setting = setting} (Described this)
+                  (record { keeps = more.same_addresses }) _ _ (spells i hi)
+
+      pub deliver : (after : State machine)
+          → this.prepared.plan.home target ≡ some home
+          → after.frames ≡ scope.frames
+          → Ready this scope locals after.memory after.cpu
+          → (answer : Option Value)
+          → after.thread ≡ resumed
+              (or_fault answer >>= caller_for this locals target rest)
+              this.site.callers
+          → ((v : Value)
+              → answer ≡ some v
+              → Holds
+                  (as_x86 this.prepared.context.declarations)
+                  (Encodes (Described this) after.memory)
+                  v
+                  (word_bytes (after.cpu.registers.x r_acc))
+                × FitsWord v)
+          → Answer after
+      deliver after _ _ _ none thread _ =
+          inl (subst⁻¹ HasFaulted thread (rw (fault-bind _, root-node fault) tt))
+      deliver after found frames now (some value) thread answer =
+          let (holds, fits) = answer value refl in
+          go (write this.prepared.context (local_types this.prepared.f) locals target value) refl
+            (rw (pure-bind _ _) at thread) holds fits
+        where
+          go : (out : Option Locals)
+              → write this.prepared.context (local_types this.prepared.f) locals target value ≡ out
+              → after.thread ≡ resumed
+                  (or_fault (bind out λ ls. some (normally ls)) >>= rest)
+                  this.site.callers
+              → Holds
+                  (as_x86 this.prepared.context.declarations)
+                  (Encodes (Described this) after.memory)
+                  value
+                  (word_bytes (after.cpu.registers.x r_acc))
+              → FitsWord value
+              → Answer after
+          go none _ at _ _ = inl (subst⁻¹ HasFaulted at (rw (fault-bind _, root-node fault) tt))
+          go (some changed) written at holds fits =
+              let (ty, listed, ok) =
+                bind_found (get_elem? (local_types this.prepared.f) target) _ written in
+              let (typed, same) = only_if_found _ _ ok in
+              let (_, _, is_ty, concrete, _, _, _, _) =
+                this.prepared.is_planned.is_home target home found in
+              let good =
+                is_of_type this.prepared.context value ty home.type
+                  (rw (some-injective _ _ (sym listed ∙ is_ty)) concrete) typed in
+              inr (record {
+                value = value;
+                ty = ty;
+                listed = listed;
+                typed = typed;
+                direct =
+                    sym (same_kind this.prepared.context.declarations value home.type good) ∙ fits;
+                thread = rw (← same, pure-bind _ rest) at at;
+                frames = frames;
+                ready = now;
+                holds = holds_as_x86 (on_arm64 this) holds;
+              })

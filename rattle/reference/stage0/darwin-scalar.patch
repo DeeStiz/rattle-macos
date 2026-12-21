@@ -1,0 +1,53 @@
+--- a/cmp/scalars.rt
++++ b/cmp/scalars.rt
+@@ -105,3 +105,3 @@
+             fn has(items: &[Self], item: &Self) -> bool {
+-                blocks::has_in_lanes(items, item)
++                blocks::has(items, item)
+             }
+--- a/num/bits.rt
++++ b/num/bits.rt
+@@ -89,4 +89,3 @@
+             {
+-                let mut bytes = [0; $bytes];
+-                if $store(&mut bytes, self) == 1 { bytes } else { self.scatter() }
++                self.scatter()
+             }
+--- a/str/chars.rt
++++ b/str/chars.rt
+@@ -148,6 +148,2 @@
+         let (len, mut index, mut count) = (bytes.len(), 0, 0);
+-        while len - index >= BLOCK {
+-            index += BLOCK;
+-            count += starts_before(bytes, index);
+-        }
+         while index < len {
+--- a/str/utf8.rt
++++ b/str/utf8.rt
+@@ -58,6 +58,6 @@
+     // What is left is the part around a fault, so this loop only has to place it.
+-    let mut index = automaton::skip_valid(bytes);
++    let mut index = 0usize;
+     while index < bytes.len() {
+         if bytes[index] < 0x80 {
+-            index = skip_ascii(bytes, index + 1);
++            index += 1;
+             continue;
+--- a/slice/comparing.rt
++++ b/slice/comparing.rt
+@@ -21,9 +21,9 @@
+ {
+-    let RefSlice { start: ours, len: _ } = left;
+-    let RefSlice { start: theirs, len: _ } = right;
+-    unsafe {
+-        let ours: *const u8 = intrinsics::retype(ours);
+-        let theirs: *const u8 = intrinsics::retype(theirs);
+-        intrinsics::compare_bytes(ours, theirs, len)
++    let mut i = 0usize;
++    while i < len {
++        if left[i] < right[i] { return -1; }
++        if left[i] > right[i] { return 1; }
++        i += 1;
+     }
++    0
+ }
