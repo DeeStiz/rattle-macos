@@ -41,6 +41,8 @@ When the check changes, update its crate root here and refresh the count. To tes
 
 Open a pull request against [`DeeStiz/rattle-macos` on `main`](https://github.com/DeeStiz/rattle-macos/pulls). Include the macOS version, commands you ran and their results. The fork owner reviews and merges changes.
 
+See [Contributors](CONTRIBUTORS.md) for the people behind the port and the upstream work it builds on.
+
 ## Upstream Rattle research preview
 
 The overview below describes the upstream project and its x86-64 Linux toolchain. Its verification claims do not automatically extend to the Apple port.
