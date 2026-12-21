@@ -1,6 +1,49 @@
-# Rattle
+# Rattle for Apple Silicon
 
-Research preview. Not maintained and not accepting contributions.
+This fork of [Anthropic’s Rattle research preview](https://github.com/anthropics/rattle) is bringing the compiler to arm64 macOS. **You can build and run small Rattle programs on a Mac today.** Building the full Rattle compiler on macOS is still in progress.
+
+[Build your first Mac executable](rattle/reference/stage0/README.md#apple-targets) · [Run the bootstrap checks](rattle/reference/stage0/README.md#stage-1-on-an-apple-silicon-mac)
+
+## macOS port status
+
+**14.5% of Stage 1 crates** (11 of 76) are in the [Darwin standard library check](rattle/reference/stage0/check-std-macos.sh) as of [`cb012da80`](https://github.com/DeeStiz/rattle-macos/commit/cb012da80d633c62e567b550b12d27dbcd05f1cb). This counts crates included in one test build. Crates vary in size, and the test exercises selected functions. The percentage measures neither total effort nor proof coverage.
+
+| Area | What works on Apple Silicon | What remains |
+| --- | --- | --- |
+| [Stage 0](rattle/reference/stage0/README.md#apple-targets) | The reference compiler builds signed arm64 Mach-O executables. Examples include multi-file programs, callbacks and shared trait objects. | The driver requires `--unproved`. AnTT checks the image, while source contracts and the full [Darwin process proof](rattle/compiler/backend/refinement/darwin/README.md) remain open. |
+| [Darwin runtime](rattle/reference/stage0/README.md#darwin-runtime-for-stage-0-programs) | Programs can use file descriptors, memory mappings and wait/wake operations. The [allocator check](rattle/reference/stage0/README.md#darwin-programs-with-the-regular-allocator) exercises `Vec` and `Box`. | The bootstrap runtime cannot create threads. General host services still depend on Linux. |
+| [Standard library](rattle/reference/stage0/README.md#darwin-std-and-the-first-compiler-crates) | The test reads UTF-8 files, formats text and writes results using `std::darwin::fs`, `limits` and `base`. | The test uses temporary library copies with scalar replacements. The ARM64 proofs still need to cover the optimized paths. |
+| [Stage 1](rattle/reference/stage0/stage1-macos.sh) | The Mac driver generates the compiler build manifest. A separate test runs the linker’s alignment code in isolation. | The [bootstrap entry point](rattle/compiler/cli/bootstrap/src/main.rt) targets x86-64 Linux. The full compiler still needs to build and run on macOS. |
+
+**Next up** is extending the standard library check to [`compiler/encoding`](rattle/compiler/encoding) and [`compiler/base/stack`](rattle/compiler/base/stack), then [`compiler/mir`](rattle/compiler/mir). Each extension should run a signed arm64 program with no stubbed functions.
+
+<details>
+<summary>How to reproduce the crate count</summary>
+
+The check builds `compiler/base` and its dependencies. Stage 1 builds `compiler/cli/bootstrap` and its dependencies. Both use [the same build definitions](rattle/bootstrap/steps.sh). From the repository root with the [Mac prerequisites](rattle/reference/stage0/README.md#apple-targets) installed, run the following to count the shared crates without compiling anything.
+
+```sh
+cd rattle
+PATH="$(brew --prefix)/opt/gnu-sed/libexec/gnubin:$PATH" "$(brew --prefix)/opt/bash/bin/bash" <<'BASH'
+source bootstrap/steps.sh
+awk 'NR == FNR { probe[$1] = 1; next }
+     { total++; shared += ($1 in probe) }
+     END { printf "%d of %d (%.1f%%)\n", shared, total, 100 * shared / total }' \
+  <(crates compiler/base) <(crates compiler/cli/bootstrap)
+BASH
+```
+
+When the check changes, update its crate root here and refresh the count. To test the actual program, run `reference/stage0/check-std-macos.sh` from `rattle/`.
+
+</details>
+
+## Contributing to the Mac port
+
+Open a pull request against [`DeeStiz/rattle-macos` on `main`](https://github.com/DeeStiz/rattle-macos/pulls). Include the macOS version, commands you ran and their results. The fork owner reviews and merges changes.
+
+## Upstream Rattle research preview
+
+The overview below describes the upstream project and its x86-64 Linux toolchain. Its verification claims do not automatically extend to the Apple port.
 
 > [!WARNING]
 > Rattle is not security audited, so it should not be used for deployment or verification of untrusted or malicious code.
