@@ -4,7 +4,7 @@
 
 ## Fork maintainer
 
-[Derek (@DeeStiz)](https://github.com/DeeStiz) maintains this fork. He integrated the Apple Silicon port, extended dispatch and memory proofs, and added Darwin checks for the allocator, standard library and compiler crates.
+[Derek (@DeeStiz)](https://github.com/DeeStiz) maintains this fork. He integrated the Apple Silicon port, extended dispatch and memory proofs, and added Darwin checks for the allocator, standard library and compiler crates. The [encoding and stack checks](https://github.com/DeeStiz/rattle-macos/commit/f2dc708f2f295fd7e891d48462953b04ec52f2f6) cover compiler file serialization and heap-backed recursion.
 
 ## Upstream work used by this fork
 

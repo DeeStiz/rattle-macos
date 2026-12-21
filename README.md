@@ -6,21 +6,21 @@ This fork of [Anthropic’s Rattle research preview](https://github.com/anthropi
 
 ## macOS port status
 
-**14.5% of Stage 1 crates** (11 of 76) are in the [Darwin standard library check](rattle/reference/stage0/check-std-macos.sh) as of [`cb012da80`](https://github.com/DeeStiz/rattle-macos/commit/cb012da80d633c62e567b550b12d27dbcd05f1cb). This counts crates included in one test build. Crates vary in size, and the test exercises selected functions. The percentage measures neither total effort nor proof coverage.
+**17.1% of Stage 1 crates** (13 of 76) are in the [Darwin standard library check](rattle/reference/stage0/check-std-macos.sh) as of [`f2dc708f2`](https://github.com/DeeStiz/rattle-macos/commit/f2dc708f2f295fd7e891d48462953b04ec52f2f6). This counts crates included in one test build. Crates vary in size, and the test exercises selected functions. The percentage measures neither total effort nor proof coverage.
 
 | Area | What works on Apple Silicon | What remains |
 | --- | --- | --- |
 | [Stage 0](rattle/reference/stage0/README.md#apple-targets) | The reference compiler builds signed arm64 Mach-O executables. Examples include multi-file programs, callbacks and shared trait objects. | The driver requires `--unproved`. AnTT checks the image, while source contracts and the full [Darwin process proof](rattle/compiler/backend/refinement/darwin/README.md) remain open. |
 | [Darwin runtime](rattle/reference/stage0/README.md#darwin-runtime-for-stage-0-programs) | Programs can use file descriptors, memory mappings and wait/wake operations. The [allocator check](rattle/reference/stage0/README.md#darwin-programs-with-the-regular-allocator) exercises `Vec` and `Box`. | The bootstrap runtime cannot create threads. General host services still depend on Linux. |
-| [Standard library](rattle/reference/stage0/README.md#darwin-std-and-the-first-compiler-crates) | The test reads UTF-8 files, formats text and writes results using `std::darwin::fs`, `limits` and `base`. | The test uses temporary library copies with scalar replacements. The ARM64 proofs still need to cover the optimized paths. |
+| [Standard library](rattle/reference/stage0/README.md#darwin-std-and-the-first-compiler-crates) | The test uses `std::darwin::fs`, `limits` and `base` for UTF-8 file I/O and formatting. It checks `encoding` with a compiler configuration and runs one million nested calls through `stack`. | The test uses temporary library copies with scalar replacements. The ARM64 proofs still need to cover the optimized paths. |
 | [Stage 1](rattle/reference/stage0/stage1-macos.sh) | The Mac driver generates the compiler build manifest. A separate test runs the linker’s alignment code in isolation. | The [bootstrap entry point](rattle/compiler/cli/bootstrap/src/main.rt) targets x86-64 Linux. The full compiler still needs to build and run on macOS. |
 
-**Next up** is extending the standard library check to [`compiler/encoding`](rattle/compiler/encoding) and [`compiler/base/stack`](rattle/compiler/base/stack), then [`compiler/mir`](rattle/compiler/mir). Each extension should run a signed arm64 program with no stubbed functions.
+**Next up** is extending the signed arm64 check to [`compiler/mir`](rattle/compiler/mir) while keeping the stub list empty.
 
 <details>
 <summary>How to reproduce the crate count</summary>
 
-The check builds `compiler/base` and its dependencies. Stage 1 builds `compiler/cli/bootstrap` and its dependencies. Both use [the same build definitions](rattle/bootstrap/steps.sh). From the repository root with the [Mac prerequisites](rattle/reference/stage0/README.md#apple-targets) installed, run the following to count the shared crates without compiling anything.
+The check builds `compiler/encoding`, the `compiler/base/stack/tests:stack_tests` helper and their dependencies. The helper itself is outside Stage 1. Stage 1 builds `compiler/cli/bootstrap` and its dependencies. Both use [the same build definitions](rattle/bootstrap/steps.sh). From the repository root with the [Mac prerequisites](rattle/reference/stage0/README.md#apple-targets) installed, run the following to count the shared crates without compiling anything.
 
 ```sh
 cd rattle
@@ -29,7 +29,7 @@ source bootstrap/steps.sh
 awk 'NR == FNR { probe[$1] = 1; next }
      { total++; shared += ($1 in probe) }
      END { printf "%d of %d (%.1f%%)\n", shared, total, 100 * shared / total }' \
-  <(crates compiler/base) <(crates compiler/cli/bootstrap)
+  <(crates compiler/encoding; crates compiler/base/stack/tests:stack_tests) <(crates compiler/cli/bootstrap)
 BASH
 ```
 
