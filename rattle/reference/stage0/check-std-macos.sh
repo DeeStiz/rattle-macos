@@ -25,7 +25,7 @@ echo 'mod text; pub use text::read_to_string;' >> "$dir/std/darwin/fs.rt"
 (
   source bootstrap/steps.sh
   declare -A staged=()
-  for crate in $(crates compiler/encoding) $(crates compiler/base/stack/tests:stack_tests); do
+  for crate in $(crates compiler/mir) $(crates compiler/base/memo) $(crates compiler/base/walk) $(crates compiler/base/stack/tests:stack_tests); do
     if [[ -n ${staged[$crate]:-} ]]; then continue; fi
     staged[$crate]=yes
     module=$(name "$crate")
@@ -41,11 +41,65 @@ echo 'mod text; pub use text::read_to_string;' >> "$dir/std/darwin/fs.rt"
     for dep in $(dependencies "$crate"); do printf ' %s' "$(name "$dep")"; done
     printf '\n'
   done
-  echo 'app app/main.rt core std limits base encoding stack stack_tests'
+  echo 'app app/main.rt core std limits base encoding stack stack_tests mir memo walk'
 ) > "$dir/crates"
 cat > "$dir/app/main.rt" <<'RT'
 use std::collections::VecDeque;
 use std::darwin::fs;
+fn mir_checks() -> bool {
+    // Visit a nested loop, then resume at the next statement in the outer body.
+    let mut empty = mir::BodyBuf::new();
+    let mut inner = mir::BodyBuf::new();
+    inner.push_loop(&mut empty);
+    let mut outer = mir::BodyBuf::new();
+    outer.push_block(&mut inner);
+    outer.push_loop(&mut empty);
+    let mut cursor = mir::Preorder::new(outer.as_body(), 0u32);
+    match cursor.next() {
+        Some((mir::Statement::Block(body), 0)) => cursor.enter_body(body, 1),
+        _ => return false,
+    }
+    match cursor.next() {
+        Some((mir::Statement::Loop(body), 1)) => if !body.is_empty() { return false; },
+        _ => return false,
+    }
+    match cursor.next() {
+        Some((mir::Statement::Loop(body), 0)) => if !body.is_empty() { return false; },
+        _ => return false,
+    }
+    cursor.next().is_none()
+}
+
+#[derive(Drop)]
+struct Candidate {
+    number: u32,
+}
+
+impl memo::Suits<u32> for Candidate {
+    ghost suits = { λ limit it. it.number ≤ limit };
+}
+
+fn memo_checks() -> bool {
+    let limit = 64u32;
+    let cell: memo::Memo<u32, Candidate> = memo::Memo::new(&limit);
+    if cell.get().is_some() { return false; }
+    if cell.fill(Candidate { number: 42 }).number != 42 { return false; }
+    if cell.fill(Candidate { number: 17 }).number != 42 { return false; }
+    match cell.get() {
+        Some(first) => first.number == 42,
+        None => false,
+    }
+}
+
+fn walk_checks() -> bool {
+    let mut nodes = walk::Preorder::new(0u32);
+    if nodes.next() != Some(0) { return false; }
+    nodes.enter(&[1u32, 4]);
+    if nodes.next() != Some(1) { return false; }
+    nodes.enter(&[2u32, 3]);
+    nodes.next() == Some(2) && nodes.next() == Some(3)
+        && nodes.next() == Some(4) && nodes.next().is_none()
+}
 
 fn stack_checks() -> bool {
     // Force growth past the inline frame and the first heap reservation.
@@ -100,6 +154,9 @@ fn main() -> u8 {
     let config = limits::CompilationConfig::new(text.len() as u32);
     if !stack_checks() { return 6; }
     if !encoding_checks() { return 7; }
+    if !mir_checks() { return 8; }
+    if !memo_checks() { return 9; }
+    if !walk_checks() { return 10; }
     let mut queue = VecDeque::new();
     queue.push_back(base::Span::new(0, config.max_type_depth()));
     let span = match queue.pop_front() {
@@ -146,4 +203,4 @@ mkdir blocked
 cp source blocked/
 mkdir blocked/output
 (cd blocked && ln -s ../run run && check_status 4)
-echo "Darwin std, encoding and stack checks passed"
+echo "Darwin std, encoding, stack, MIR, memo and walk checks passed"

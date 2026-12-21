@@ -131,7 +131,7 @@ and zero uncompiled functions. Source contracts remain unproved.
 ### Darwin std and the first compiler crates
 
 Run `reference/stage0/check-std-macos.sh` on Apple Silicon. The script
-builds `compiler/encoding`, `compiler/base/stack` and the stack test
+builds `compiler/mir`, `compiler/base/memo`, `compiler/base/walk` and the stack test
 helper with their dependencies from the Stage 1 Bazel
 labels, then links a test program. The program passes a UTF-8 byte count
 through `limits::CompilationConfig` and a `VecDeque<base::Span>`, formats
@@ -145,6 +145,13 @@ a compiler configuration, checks the little-endian bytes and round-trips
 the checksummed file in memory. A changed byte must produce `BadChecksum`
 and a truncated payload must produce `UnexpectedEnd`. Exit codes 6 and 7
 identify failures in the stack and encoding checks respectively.
+
+The MIR check builds an outer block with a loop inside, followed by a
+second loop. It checks the traversal tags as the cursor enters the block
+and returns to the outer body. The memo check fills an empty cell twice
+on one thread and verifies that the first value survives. The preorder
+check visits two levels of children and verifies sibling order and
+exhaustion. Failures return 8 for MIR, 9 for memo and 10 for preorder.
 
 The script copies core and std into a fresh `build/std-probe.*` directory.
 `darwin-scalar.patch` selects scalar code for byte search, comparison,
