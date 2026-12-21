@@ -131,16 +131,24 @@ and zero uncompiled functions. Source contracts remain unproved.
 ### Darwin std and the first compiler crates
 
 Run `reference/stage0/check-std-macos.sh` on Apple Silicon. The script
-builds the dependency closure of `compiler/base` from the Stage 1 Bazel
+builds `compiler/encoding`, `compiler/base/stack` and the stack test
+helper with their dependencies from the Stage 1 Bazel
 labels, then links a test program. The program passes a UTF-8 byte count
 through `limits::CompilationConfig` and a `VecDeque<base::Span>`, formats
 the length with `format!`, appends text to a `String` and writes the result.
-It checks the image proof, signature, architecture and empty stub list
+The driver checks the image proof, signature, architecture and empty stub list
 before running. Stage 0 leaves Rattle source contracts unproved.
+
+The program also pushes and pops 1,024 numbered frames, then calls the
+existing stack test machine through one million nested calls. It serializes
+a compiler configuration, checks the little-endian bytes and round-trips
+the checksummed file in memory. A changed byte must produce `BadChecksum`
+and a truncated payload must produce `UnexpectedEnd`. Exit codes 6 and 7
+identify failures in the stack and encoding checks respectively.
 
 The script copies core and std into a fresh `build/std-probe.*` directory.
 `darwin-scalar.patch` selects scalar code for byte search, comparison,
-integer serialization, UTF-8 validation and character counting. The ARM64
+integer reads and writes, UTF-8 validation and character counting. The ARM64
 proof does not yet cover the SIMD, transmute and bulk comparison operations
 used by those fast paths. The patch applies only to this copy.
 

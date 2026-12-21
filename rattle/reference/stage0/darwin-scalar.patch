@@ -7,6 +7,13 @@
              }
 --- a/num/bits.rt
 +++ b/num/bits.rt
+@@ -78,6 +78,2 @@
+             {
+-                let (number, order) = $join(bytes);
+-                if order == 1 {
+-                    return number;
+-                }
+                 $T::gather(bytes)
 @@ -89,4 +89,3 @@
              {
 -                let mut bytes = [0; $bytes];

@@ -24,20 +24,73 @@ echo 'mod text; pub use text::read_to_string;' >> "$dir/std/darwin/fs.rt"
 # Obtain the dependency closure from the same Bazel labels as Stage 1.
 (
   source bootstrap/steps.sh
-  for crate in $(crates compiler/base); do
+  declare -A staged=()
+  for crate in $(crates compiler/encoding) $(crates compiler/base/stack/tests:stack_tests); do
+    if [[ -n ${staged[$crate]:-} ]]; then continue; fi
+    staged[$crate]=yes
     module=$(name "$crate")
-    if [[ $module != std && $module != core ]]; then
+    if [[ $module == stack_tests ]]; then
+      # Stage 0 has no cfg(test). Keep the counter, omit its test harness.
+      mkdir "$dir/stack_tests"
+      sed '/^#\[cfg(test)\]$/{N;s/^#\[cfg(test)\]\nmod tests;$//;}' \
+        "$(root "$crate")" > "$dir/stack_tests/lib.rt"
+    elif [[ $module != std && $module != core ]]; then
       ln -s "$PWD/$(dirname "$(root "$crate")")" "$dir/$module"
     fi
     printf '%s %s/lib.rt' "$module" "$module"
     for dep in $(dependencies "$crate"); do printf ' %s' "$(name "$dep")"; done
     printf '\n'
   done
-  echo 'app app/main.rt core std limits base'
+  echo 'app app/main.rt core std limits base encoding stack stack_tests'
 ) > "$dir/crates"
 cat > "$dir/app/main.rt" <<'RT'
 use std::collections::VecDeque;
 use std::darwin::fs;
+
+fn stack_checks() -> bool {
+    // Force growth past the inline frame and the first heap reservation.
+    let mut frames = stack::Stack::new();
+    let mut n = 0u32;
+    while n < 1024 {
+        frames.push(n);
+        n += 1;
+    }
+    while n > 0 {
+        n -= 1;
+        match frames.pop() {
+            Some(value) => if value != n { return false; },
+            None => return false,
+        }
+    }
+    if !frames.is_empty() { return false; }
+    let mut seen = false;
+    if stack_tests::count(1_000_000, &mut seen) != 1_000_000 || !seen { return false; }
+
+    true
+}
+
+fn encoding_checks() -> bool {
+    let config = limits::CompilationConfig::new(0x0102_0304);
+    let mut file = encoding::to_bytes(&config);
+    if file.len() != 12 || file[0] != 4 || file[1] != 3 || file[2] != 2 || file[3] != 1 {
+        return false;
+    }
+    match encoding::from_bytes::<limits::CompilationConfig>(file.as_slice()) {
+        Ok(decoded) => if decoded.max_type_depth() != config.max_type_depth() { return false; },
+        Err(_) => return false,
+    }
+    file[0] = 6;
+    match encoding::from_bytes::<limits::CompilationConfig>(file.as_slice()) {
+        Err(error) => if error.kind() != encoding::DecodeErrorKind::BadChecksum { return false; },
+        Ok(_) => return false,
+    }
+    let short = [5u8, 0, 0];
+    match encoding::from_payload::<limits::CompilationConfig>(&short) {
+        Err(error) => error.kind() == encoding::DecodeErrorKind::UnexpectedEnd,
+        Ok(_) => false,
+    }
+}
+
 
 fn main() -> u8 {
     let text = match fs::read_to_string("source") {
@@ -45,6 +98,8 @@ fn main() -> u8 {
         Err(code) => if code == -92 { return 5; } else { return 1; },
     };
     let config = limits::CompilationConfig::new(text.len() as u32);
+    if !stack_checks() { return 6; }
+    if !encoding_checks() { return 7; }
     let mut queue = VecDeque::new();
     queue.push_back(base::Span::new(0, config.max_type_depth()));
     let span = match queue.pop_front() {
@@ -91,4 +146,4 @@ mkdir blocked
 cp source blocked/
 mkdir blocked/output
 (cd blocked && ln -s ../run run && check_status 4)
-echo "Darwin std and compiler checks passed"
+echo "Darwin std, encoding and stack checks passed"
