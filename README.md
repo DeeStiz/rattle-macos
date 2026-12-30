@@ -6,7 +6,7 @@ This fork of [Anthropic’s Rattle research preview](https://github.com/anthropi
 
 ## macOS port status
 
-**100.0% of Stage 1 crates** (76 of 76) are in the [Darwin standard library check](rattle/reference/stage0/check-std-macos.sh) as of [`b2edf0319`](https://github.com/DeeStiz/rattle-macos/commit/b2edf0319) plus the expansion on `apple/darwin-workers`. This counts crates included in one test build. Crates vary in size, and the test exercises selected functions. The percentage measures neither total effort nor proof coverage.
+**100.0% of Stage 1 crates** (76 of 76) are in the [Darwin standard library check](rattle/reference/stage0/check-std-macos.sh) as of [`ba4284d36`](https://github.com/DeeStiz/rattle-macos/commit/ba4284d36). This counts crates included in one test build. Crates vary in size, and the test exercises selected functions. The percentage measures neither total effort nor proof coverage.
 
 | Area | What works on Apple Silicon | What remains |
 | --- | --- | --- |
