@@ -10,7 +10,7 @@ from Rattle.assembler.specs.Instructions use Bits64, Bits8
 from Rattle.base.specs.Item use item_id
 from Rattle.object.specs.Object use Definition
 from Rattle.object.types use
-    MapPages, Overflow, Panic, PointersEnd, PointersStart, RemapPages, Spawn, Start, UnmapPages,
+    FirstLocal, MapPages, Overflow, Panic, PointersEnd, PointersStart, RemapPages, Spawn, Start, UnmapPages,
     Wait, Wake, contents-Contents as Kinds, symbol-Symbol as Symbol
 from Rattle.runtime.specs.Inputs use bounds_symbol
 from RattleArm64.Syntax use
@@ -288,9 +288,133 @@ wake_code sizes here_off =
     ++ emit (mov_wide true movz 0 0 0)
     ++ pop_fp_lr_ret
 
--- Refuses every spawn by returning 0, which MIR allows as a refusal. There are no threads yet.
-unfoldable pub spawn_code : Code
-spawn_code = emit (mov_wide true movz 0 0 0) ++ emit (branch_reg ret 30)
+-- The first page carries the image base, function descriptor and argument.
+-- The zero-filled tail has the same layout as the initial thread's TLS.
+abbrev worker_bytes : Sizes → ℕ
+worker_bytes sizes = 16384 + sizes.locals
+
+-- Save the Darwin nonvolatile registers before entering the Rattle calling
+-- convention. The worker owns its mapping from successful pthread_create.
+abbrev worker_entry : Sizes → Code
+worker_entry sizes =
+    push_fp_lr
+    ++ sub_imm 31 31 112 scratch0
+    ++ store_at Bits64 31 0 19
+    ++ store_at Bits64 31 8 20
+    ++ store_at Bits64 31 16 21
+    ++ store_at Bits64 31 24 22
+    ++ store_at Bits64 31 32 23
+    ++ store_at Bits64 31 40 24
+    ++ store_at Bits64 31 48 25
+    ++ store_at Bits64 31 56 26
+    ++ store_at Bits64 31 64 27
+    ++ store_at Bits64 31 72 28
+    ++ store_at Bits64 31 80 0
+    ++ load_at Bits64 false 0 0 22
+    ++ stack_probe sizes 8388608
+    ++ load_at Bits64 false 31 80 19
+    -- X28 is a bias relative to the image's thread-local addresses.
+    ++ mov64_fixed 20 (marker_offset sizes FirstLocal)
+    ++ emit (add_sub_shift true false false lsl 22 0 20 20)
+    ++ add_imm 28 19 16384 scratch0
+    ++ emit (add_sub_shift true true false lsl 20 0 28 28)
+    -- The word immediately before the public pointer is a displacement.
+    ++ load_at Bits64 false 19 8 20
+    ++ sub_imm 21 20 8 scratch0
+    ++ load_at Bits64 false 21 0 21
+    ++ emit (add_sub_shift true false false lsl 21 0 20 20)
+    ++ load_at Bits64 false 19 16 0
+    ++ add_imm 8 31 96 scratch0
+    ++ emit (branch_reg blr 20)
+    ++ load_at Bits64 false 31 80 0
+    ++ load_at Bits64 false 0 0 22
+    ++ mov64_fixed 1 (worker_bytes sizes)
+    ++ call_got_x22 sizes "_munmap"
+    ++ load_at Bits64 false 31 0 19
+    ++ load_at Bits64 false 31 8 20
+    ++ load_at Bits64 false 31 16 21
+    ++ load_at Bits64 false 31 24 22
+    ++ load_at Bits64 false 31 32 23
+    ++ load_at Bits64 false 31 40 24
+    ++ load_at Bits64 false 31 48 25
+    ++ load_at Bits64 false 31 56 26
+    ++ load_at Bits64 false 31 64 27
+    ++ load_at Bits64 false 31 72 28
+    ++ add_imm 31 31 112 scratch0
+    ++ mov64 0 0
+    ++ pop_fp_lr_ret
+
+-- Darwin pthread functions return an int. Only inspect the low word.
+abbrev if_success : Code → Code
+if_success body =
+    emit (add_sub_imm 0 1 1 0 0 0 31) ++ jump_if ne (size_of body) ++ body
+
+-- Spawn(entry, argument, requested stack bytes) returns a boolean. Use an
+-- 8 MiB Rattle stack with 1 MiB of extra room for pthread startup and calls.
+-- Keep pthread_attr_t (64 bytes) and pthread_t on the parent's stack.
+unfoldable pub spawn_code : Sizes → (here_off : ℕ) → Code
+spawn_code sizes here_off =
+    let worker = worker_entry sizes in
+    let save =
+      jump (size_of worker) ++ worker
+      ++ push_fp_lr
+      ++ sub_imm 31 31 128 scratch0
+      ++ store_at Bits64 31 80 19
+      ++ store_at Bits64 31 88 20
+      ++ store_at Bits64 31 96 21
+      ++ store_at Bits64 31 104 22
+      ++ mov_reg 19 0 ++ mov_reg 20 1 ++ mov64 21 0 in
+    let release =
+      load_at Bits64 false 31 112 0
+      ++ mov64_fixed 1 (worker_bytes sizes)
+      ++ call_got_x22 sizes "_munmap" in
+    let create =
+      store_at Bits64 31 112 0
+      ++ store_at Bits64 0 0 22
+      ++ store_at Bits64 0 8 19
+      ++ store_at Bits64 0 16 20
+      ++ mov_reg 3 0
+      ++ add_imm 0 31 64 scratch0
+      ++ add_imm 1 31 0 scratch0
+      ++ mov64_fixed 2 (here_off + jump_size)
+      ++ emit (add_sub_shift true false false lsl 22 0 2 2)
+      ++ call_got_x22 sizes "_pthread_create"
+      ++ emit (add_sub_imm 0 1 1 0 0 0 31)
+      ++ jump_if eq (size_of release + jump_size)
+      ++ release
+      ++ jump (size_of (mov64 21 1))
+      ++ mov64 21 1 in
+    let allocate =
+      mov64 0 0 ++ mov64_fixed 1 (worker_bytes sizes)
+      ++ mov64 2 3 ++ mov64 3 0x1002 ++ mov64 4 (2 ^ 64 - 1) ++ mov64 5 0
+      ++ call_got_x22 sizes "_mmap"
+      ++ emit (add_sub_imm 1 0 1 0 1 0 31)
+      ++ jump_if eq (size_of create) ++ create in
+    let setup =
+      add_imm 0 31 0 scratch0 ++ mov64 1 2
+      ++ call_got_x22 sizes "_pthread_attr_setdetachstate"
+      ++ if_success (
+        add_imm 0 31 0 scratch0 ++ mov64 1 9437184
+        ++ call_got_x22 sizes "_pthread_attr_setstacksize"
+        ++ if_success allocate)
+      ++ add_imm 0 31 0 scratch0
+      ++ call_got_x22 sizes "_pthread_attr_destroy" in
+    let init =
+      add_imm 0 31 0 scratch0 ++ call_got_x22 sizes "_pthread_attr_init"
+      ++ if_success setup in
+    save
+    ++ image_base_at 22 scratch1 (here_off + size_of save)
+    ++ mov64 0 8388608
+    ++ emit (add_sub_shift true true true lsl 2 0 0 31)
+    ++ jump_if Condition.cc (size_of init)
+    ++ init
+    ++ mov_reg 0 21
+    ++ load_at Bits64 false 31 80 19
+    ++ load_at Bits64 false 31 88 20
+    ++ load_at Bits64 false 31 96 21
+    ++ load_at Bits64 false 31 104 22
+    ++ add_imm 31 31 128 scratch0
+    ++ pop_fp_lr_ret
 
 -- ---- POSIX `SystemCall` wrapper (bridges `-1` + `*___error()` to `-errno`)
 
@@ -364,6 +488,7 @@ runtime_definitions sizes places wanted main_off stack_size = do
   start_off ← places (routine_item Start)
   map_off ← places (routine_item MapPages)
   unmap_off ← places (routine_item UnmapPages)
+  spawn_off ← places (routine_item Spawn)
   wait_off ← places (routine_item Wait)
   wake_off ← places (routine_item Wake)
   bounds_off ← places (static_item 2001)
@@ -374,7 +499,7 @@ runtime_definitions sizes places wanted main_off stack_size = do
   d_map ← as_def (Symbol.Runtime MapPages) (map_pages_code sizes map_off)
   d_unmap ← as_def (Symbol.Runtime UnmapPages) (unmap_pages_code sizes unmap_off)
   d_remap ← as_def (Symbol.Runtime RemapPages) remap_pages_code
-  d_spawn ← as_def (Symbol.Runtime Spawn) spawn_code
+  d_spawn ← as_def (Symbol.Runtime Spawn) (spawn_code sizes spawn_off)
   d_wait ← as_def (Symbol.Runtime Wait) (wait_code sizes wait_off)
   d_wake ← as_def (Symbol.Runtime Wake) (wake_code sizes wake_off)
   calls ← calls_among sizes places wanted darwin_rows

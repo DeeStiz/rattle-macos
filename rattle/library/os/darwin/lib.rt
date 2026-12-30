@@ -8,6 +8,11 @@ pub use intrinsics::{atomic_load, atomic_store, compare_exchange, fetch_add, swa
 pub use intrinsics::{timed_wait, wait, wake_all};
 pub use core::darwin::{close, getpid, open, read, write};
 
+/// On success the detached worker owns the argument until its entry returns.
+/// The caller must keep the storage live and synchronize every shared access.
+#[intrinsic = "spawn"]
+pub unsafe fn spawn<T>(entry: unsafe fn(*mut T), argument: *mut T, stack_size: u64) -> bool;
+
 /// Open an existing NUL-terminated path for reading. Keep the descriptor out
 /// of child processes. Darwin's O_CLOEXEC differs from Linux's.
 pub unsafe fn open_read(path: *const u8) -> isize {

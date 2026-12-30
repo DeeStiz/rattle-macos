@@ -206,7 +206,7 @@ mod _ (link : Loaded) where
           × ((base link + limit ≤ (host link).setting.stack.start)
               ⊎ (link.launch.stack_top ≤ base link))
           × (base link % darwin_page_size ≡ 0) =
-        grind_qf only link.valid in
+        grind_qf only link.valid steps 12800000 in
       let upper : start_of hints.sizes laid.section + size_in hints laid.section ≤ limit =
         grind_qf only in
       (omega only bounds, omega only (bounds, laid.is_within, upper),
