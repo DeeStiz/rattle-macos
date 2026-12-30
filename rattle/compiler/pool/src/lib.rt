@@ -13,7 +13,7 @@
 //!
 //! The same workers run jobs that wait for one another (`agenda`). `snapshot` serves only the proofs.
 
-#![targets("x86_64-linux")]
+#![targets("x86_64-linux", "aarch64-macos")]
 #![total]
 
 ghost { from Rattle.pool.specs.Map use Accepts, Maps };
@@ -29,6 +29,7 @@ mod task;
 mod workers;
 
 pub use agenda::Agenda;
+pub use indices::Indices;
 use agenda::Shared;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;

@@ -7,7 +7,7 @@
 from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from Rattle.assembler.specs.Machine use load
 from Rattle.x64_refinement.specs.Convention use Holds, bytes_from, padded
-from Rattle.x64_refinement.specs.Lemmas.Values use cond_found, holds_moves, holds_weaken
+from Rattle.x64_refinement.specs.Lemmas.Values use cond_found, holds_moves, holds_unit, holds_weaken
 from RattleArm64.Step use Registers
 from RattleDenotation.Context use Action, concrete, gives, has_type, usize_value
 from RattleDenotation.Denotation use
@@ -30,7 +30,7 @@ from RattleLanguage.Syntax use
     Intrinsic, Local, Operand, Rvalue, TermIndex, Ty, assign, constant, copy, local_types, operand
 from RattleLanguage.Target use apple_arm64, unsigned_word
 from RattleLanguage.Types use Concrete, Declarations, array_of, as_const, lookup
-from RattleLanguage.Value use Value, aggregate, from_values, to_values
+from RattleLanguage.Value use Value, aggregate, from_values, to_values, unit
 from RattleMachine.Thread use Computation
 from RattleMemory.Memory use Memory
 from RattleMini.Frames use Home, first_home, result_depth, temporary_bytes
@@ -40,7 +40,7 @@ use RattleMini.Operands
 from RattleMini.Operands use local, reader
 from RattleMini.Simple use evaluate, run_intrinsic, simple
 from RattleMini.Statements.Scalars use computed
-from RattleMini.Words use Command
+from RattleMini.Words use Command, skip
 from RattleMiniArm64Proof.Invariant use
     Activation, At, Described, GoalArm64, HasValue, IsDoneBy, IsFrame, IsLaidOut, IsOwed, Ready,
     Scope, encoding_in, frame_after_command, frame_fits, frame_pointer, is_ordered, is_temporary,
@@ -58,7 +58,7 @@ from RattleMiniProof.Machine.Meaning use AllIn, CanCompute, value as word_value
 from RattleMiniProof.Machine.Placed use past
 from RattleMiniProof.Machine.Scene use Gives, Is, Scene
 from RattleMiniProof.Objects.Addresses use field_found, field_holds, plus_is
-from RattleMiniProof.Objects.Building use EachWrites, build_writes, fill_array_writes, move_writes
+from RattleMiniProof.Objects.Building use EachWrites, build_writes, fill_array_writes, move_writes, skip_changes
 from RattleMiniProof.Objects.Claims use CanWrite, IsOf, Writes, with_bytes
 from RattleMiniProof.Objects.Layouts use alignment_found, has_size, size_found
 from RattleMiniProof.Objects.Scalars use HasPublicProvenance, number_of, scalar_has_size, set_writes
@@ -100,6 +100,7 @@ from_operands (Rvalue.intrinsic Intrinsic.with_addr _) = true
 from_operands (Rvalue.intrinsic Intrinsic.funnel_shl _) = true
 from_operands (Rvalue.intrinsic Intrinsic.funnel_shr _) = true
 from_operands (Rvalue.intrinsic (Intrinsic.repeat _) [ _ ]) = true
+from_operands (Rvalue.intrinsic Intrinsic.spin_loop []) = true
 from_operands _ = false
 
 pub no_late_method :
@@ -890,6 +891,25 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
             set_local target home is_home command it.value result it.n set_it it.is_number
               it.is_public it.gives)
 
+      by_spin_loop :
+          evaluate this.prepared.context this.prepared.plan this.host.places target
+              (object_of home) (Rvalue.intrinsic Intrinsic.spin_loop [])
+            ≡ some command
+          → Mir.evaluate this.prepared.context locals (Rvalue.intrinsic Intrinsic.spin_loop [])
+            ≡ some act
+          → Produces
+      unfolding evaluate run_intrinsic RattleMiniProof.Machine.Meaning.after
+      by_spin_loop code acts =
+          let gave : some (ret unit) ≡ some act = acts in
+          let skip_code : some skip ≡ some command = code in
+          (unit, sym (some-injective _ _ gave),
+            λ is_of. rw (← some-injective _ _ skip_code)
+              (record {
+                changes = skip_changes scene (address home) home.size;
+                holds = holds_unit (as_x86 this.prepared.context.declarations) refl
+                  (Described this) h.memory (bytes_from (address home) scene.bytes);
+              }))
+
       produces : (rv : Rvalue)
           → from_operands rv ≡ true
           → evaluate this.prepared.context this.prepared.plan this.host.places target
@@ -899,6 +919,7 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
           → Mir.evaluate this.prepared.context locals rv ≡ some act
           → Produces
       unfolding evaluate run_intrinsic
+      produces (Rvalue.intrinsic Intrinsic.spin_loop []) _ = by_spin_loop
       produces (Rvalue.construct ty variant args) _ = by_construct ty variant args
       produces (Rvalue.extract a variant index) _ = by_extract a variant index
       produces (Rvalue.const_value term) _ = by_const term

@@ -65,6 +65,10 @@ pub data LibSysSym : Type 0 where
   sym_mprotect : LibSysSym
   sym_pthread_create : LibSysSym
   sym_pthread_detach : LibSysSym
+  sym_attr_init : LibSysSym
+  sym_attr_detach : LibSysSym
+  sym_attr_stack : LibSysSym
+  sym_attr_destroy : LibSysSym
   sym_pthread : PthreadQuery → LibSysSym
   sym_ulock_wait : LibSysSym
   sym_ulock_wait2 : LibSysSym
@@ -94,6 +98,10 @@ libsys_name sym_munmap = "_munmap"
 libsys_name sym_mprotect = "_mprotect"
 libsys_name sym_pthread_create = "_pthread_create"
 libsys_name sym_pthread_detach = "_pthread_detach"
+libsys_name sym_attr_init = "_pthread_attr_init"
+libsys_name sym_attr_detach = "_pthread_attr_setdetachstate"
+libsys_name sym_attr_stack = "_pthread_attr_setstacksize"
+libsys_name sym_attr_destroy = "_pthread_attr_destroy"
 libsys_name (sym_pthread thread_self) = "_pthread_self"
 libsys_name (sym_pthread stack_addr) = "_pthread_get_stackaddr_np"
 libsys_name (sym_pthread stack_extent) = "_pthread_get_stacksize_np"
@@ -137,7 +145,7 @@ fixed_imports = [ sym_mmap, sym_munmap, sym_mprotect, sym_pthread_create, sym_pt
     sym_os_sync_wait_deadline, sym_os_sync_wake_any, sym_os_sync_wake_all, sym_sched_yield,
     sym_tlv_bootstrap, sym_error, sym_exit, sym_abort, sym_clock_gettime, sym_read, sym_write,
     sym_open, sym_close, sym_os_sync_wait_timeout, sym_pthread stack_addr,
-    sym_pthread stack_extent ]
+    sym_pthread stack_extent, sym_attr_init, sym_attr_detach, sym_attr_stack, sym_attr_destroy ]
 
 abbrev pub lookup_libsys_name : String → Option LibSysSym
 lookup_libsys_name name = elim (find (λ s. same_str name (libsys_name s)) fixed_imports) [

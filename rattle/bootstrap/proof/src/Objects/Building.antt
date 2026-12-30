@@ -212,7 +212,7 @@ mod _ (scene : Scene) (first rest : Command)
   unfolding after
   after_both = refl
 
-skip_changes : (scene : Scene) (start room : ℕ) → Changes scene skip start room
+pub skip_changes : (scene : Scene) (start room : ℕ) → Changes scene skip start room
 unfolding CanRun after
 skip_changes scene _ _ = record { can_run = tt; only = λ _ _. refl; are_bytes = scene.are_bytes }
 

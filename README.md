@@ -6,22 +6,22 @@ This fork of [Anthropic’s Rattle research preview](https://github.com/anthropi
 
 ## macOS port status
 
-**21.1% of Stage 1 crates** (16 of 76) are in the [Darwin standard library check](rattle/reference/stage0/check-std-macos.sh) as of [`380ea295e`](https://github.com/DeeStiz/rattle-macos/commit/380ea295e572a58f4df6a198865b2b86cfbf316f). This counts crates included in one test build. Crates vary in size, and the test exercises selected functions. The percentage measures neither total effort nor proof coverage.
+**100.0% of Stage 1 crates** (76 of 76) are in the [Darwin standard library check](rattle/reference/stage0/check-std-macos.sh) as of [`ba4284d36`](https://github.com/DeeStiz/rattle-macos/commit/ba4284d36). This counts crates included in one test build. Crates vary in size, and the test exercises selected functions. The percentage measures neither total effort nor proof coverage.
 
 | Area | What works on Apple Silicon | What remains |
 | --- | --- | --- |
 | [Stage 0](rattle/reference/stage0/README.md#apple-targets) | The reference compiler builds signed arm64 Mach-O executables. Examples include multi-file programs, callbacks and shared trait objects. | The driver requires `--unproved`. AnTT checks the image, while source contracts and the full [Darwin process proof](rattle/compiler/backend/refinement/darwin/README.md) remain open. |
-| [Darwin runtime](rattle/reference/stage0/README.md#darwin-runtime-for-stage-0-programs) | Programs can use file descriptors, memory mappings and wait/wake operations. The [allocator check](rattle/reference/stage0/README.md#darwin-programs-with-the-regular-allocator) exercises `Vec` and `Box`. | The bootstrap runtime cannot create threads. General host services still depend on Linux. |
+| [Darwin runtime](rattle/reference/stage0/README.md#darwin-runtime-for-stage-0-programs) | Programs can use file descriptors, memory mappings and wait/wake operations. The [allocator check](rattle/reference/stage0/README.md#darwin-programs-with-the-regular-allocator) exercises `Vec` and `Box`. The Darwin check runs a two-thread `pool::Pool::map` through `pthread_create`. | General host services still depend on Linux. |
 | [Standard library](rattle/reference/stage0/README.md#darwin-std-and-the-first-compiler-crates) | The test uses `std::darwin::fs`, `limits` and `base` for UTF-8 file I/O and formatting. It checks `encoding` with a compiler configuration and runs one million nested calls through `stack`. | The test uses temporary library copies with scalar replacements. The ARM64 proofs still need to cover the optimized paths. |
-| [Compiler data structures](rattle/reference/stage0/README.md#darwin-std-and-the-first-compiler-crates) | The test visits nested MIR bodies, checks preorder traversal and verifies that a memo cell retains its first value. | The memo test runs on one thread. Concurrent fills remain untested on macOS. |
-| [Stage 1](rattle/reference/stage0/stage1-macos.sh) | The Mac driver generates the compiler build manifest. A separate test runs the linker’s alignment code in isolation. | The [bootstrap entry point](rattle/compiler/cli/bootstrap/src/main.rt) targets x86-64 Linux. The full compiler still needs to build and run on macOS. |
+| [Compiler data structures](rattle/reference/stage0/README.md#darwin-std-and-the-first-compiler-crates) | The test visits nested MIR bodies, checks preorder traversal, verifies that a memo cell retains its first value, and checks `types::Level` and `types::Table`. | The memo test runs on one thread. Concurrent fills remain untested on macOS. |
+| [Stage 1](rattle/reference/stage0/stage1-macos.sh) | Every Stage 1 crate now declares `aarch64-macos`: `stage1-macos.sh --prepare` reports 76 crates with 0 explicit exclusions, and the Darwin check builds all of them. | A full Stage 1 build (`stage1-macos.sh --unproved`) has not yet been run end to end. The full compiler still needs to build and run on macOS. |
 
-**Next up** are [`compiler/pool`](rattle/compiler/pool) and [`compiler/pool/parallel`](rattle/compiler/pool/parallel). Running multiple workers will require Darwin thread support.
+**Next up** is a full Stage 1 build on macOS, followed by proof coverage for the optimized paths the check currently avoids with scalar replacements.
 
 <details>
 <summary>How to reproduce the crate count</summary>
 
-The check builds `compiler/mir`, `compiler/base/memo`, `compiler/base/walk`, the `compiler/base/stack/tests:stack_tests` helper and their dependencies. The helper itself is outside Stage 1. Stage 1 builds `compiler/cli/bootstrap` and its dependencies. Both use [the same build definitions](rattle/bootstrap/steps.sh). From the repository root with the [Mac prerequisites](rattle/reference/stage0/README.md#apple-targets) installed, run the following to count the shared crates without compiling anything.
+The check builds `compiler/mir`, `compiler/types`, the `compiler/base/stack/tests:stack_tests` helper, `compiler/backend/abi/ffi/foreign`, `compiler/backend/abi/layout`, `compiler/backend/object`, `compiler/backend/x86/assembler`, `compiler/backend/abi/ffi/adapters`, `compiler/backend/runtime`, `compiler/backend/abi/ffi/hosted`, `compiler/backend/abi/tables/recipes`, `compiler/syntax`, `compiler/traits`, `compiler/resolve`, `compiler/body`, `compiler/typeck`, `compiler/elaborate`, `compiler/engine`, `compiler/interpreter`, `compiler/lower`, `compiler/backend/codegen/baseline`, `compiler/backend/bodies`, `compiler/borrowck`, `compiler/driver`, `compiler/cli` and `compiler/cli/bootstrap`, plus their dependencies. The helper itself is outside Stage 1. Stage 1 builds `compiler/cli/bootstrap` and its dependencies. Both use [the same build definitions](rattle/bootstrap/steps.sh). From the repository root with the [Mac prerequisites](rattle/reference/stage0/README.md#apple-targets) installed, run the following to count the shared crates without compiling anything.
 
 ```sh
 cd rattle
@@ -30,7 +30,7 @@ source bootstrap/steps.sh
 awk 'NR == FNR { probe[$1] = 1; next }
      { total++; shared += ($1 in probe) }
      END { printf "%d of %d (%.1f%%)\n", shared, total, 100 * shared / total }' \
-  <(crates compiler/mir; crates compiler/base/memo; crates compiler/base/walk; crates compiler/base/stack/tests:stack_tests) <(crates compiler/cli/bootstrap)
+  <(crates compiler/mir; crates compiler/types; crates compiler/base/stack/tests:stack_tests; crates compiler/backend/abi/ffi/foreign; crates compiler/backend/abi/layout; crates compiler/backend/object; crates compiler/backend/x86/assembler; crates compiler/backend/abi/ffi/adapters; crates compiler/backend/runtime; crates compiler/backend/abi/ffi/hosted; crates compiler/backend/abi/tables/recipes; crates compiler/syntax; crates compiler/traits; crates compiler/resolve; crates compiler/body; crates compiler/typeck; crates compiler/elaborate; crates compiler/engine; crates compiler/interpreter; crates compiler/lower; crates compiler/backend/codegen/baseline; crates compiler/backend/bodies; crates compiler/borrowck; crates compiler/driver; crates compiler/cli; crates compiler/cli/bootstrap) <(crates compiler/cli/bootstrap)
 BASH
 ```
 

@@ -548,7 +548,7 @@ mod _ (source : Source) (ids : List ℕ) (hints : Hints) (dest : Destination) wh
       pub maps : Located Runtime.MapPages (map_pages_code hints.sizes)
       pub unmaps : Located Runtime.UnmapPages (unmap_pages_code hints.sizes)
       pub remaps : Located Runtime.RemapPages λ _. remap_pages_code
-      pub spawns : Located Runtime.Spawn λ _. spawn_code
+      pub spawns : Located Runtime.Spawn (spawn_code hints.sizes)
       pub waits : Located Runtime.Wait (wait_code hints.sizes)
       pub wakes : Located Runtime.Wake (wake_code hints.sizes)
       pub system_call : (row : DarwinRow) (offset : ℕ)
@@ -565,6 +565,7 @@ mod _ (source : Source) (ids : List ℕ) (hints : Hints) (dest : Destination) wh
         let (s, has_s, more) = bind_found (known (routine_item Start)) _ made in
         let (m, has_m, more) = bind_found (known (routine_item Runtime.MapPages)) _ more in
         let (u, has_u, more) = bind_found (known (routine_item Runtime.UnmapPages)) _ more in
+        let (p, has_p, more) = bind_found (known (routine_item Runtime.Spawn)) _ more in
         let (w, has_w, more) = bind_found (known (routine_item Runtime.Wait)) _ more in
         let (k, has_k, more) = bind_found (known (routine_item Runtime.Wake)) _ more in
         let (bounds, has_bounds, more) = bind_found (known (static_item input_bounds_id)) _ more in
@@ -582,7 +583,7 @@ mod _ (source : Source) (ids : List ℕ) (hints : Hints) (dest : Destination) wh
         let (remap, remaps, more) =
           bind_found (as_def (Symbol.Runtime Runtime.RemapPages) remap_pages_code) _ more in
         let (spawn, spawns, more) =
-          bind_found (as_def (Symbol.Runtime Runtime.Spawn) spawn_code) _ more in
+          bind_found (as_def (Symbol.Runtime Runtime.Spawn) (spawn_code sizes p)) _ more in
         let (wait, waits, more) =
           bind_found (as_def (Symbol.Runtime Runtime.Wait) (wait_code sizes w)) _ more in
         let (wake, wakes, more) =
@@ -619,7 +620,7 @@ mod _ (source : Source) (ids : List ℕ) (hints : Hints) (dest : Destination) wh
               routine_bytes Runtime.RemapPages _ remap remaps
                 (subst (λ defs. Contains defs remap) listed (6, omega only, refl));
           spawns =
-              routine_bytes Runtime.Spawn _ spawn spawns
+              locate Runtime.Spawn (spawn_code sizes) p spawn has_p spawns
                 (subst (λ defs. Contains defs spawn) listed (7, omega only, refl));
           waits =
               locate Runtime.Wait (wait_code sizes) w wait has_w waits

@@ -21,11 +21,23 @@ cp "$d/host.rt" "$d/fs.rt" "$d/src/io.rt" "$dir/std/darwin/"
 cp "$d/src/fs.rt" "$dir/std/darwin/fs/stream.rt"
 cp "$d/text.rt" "$dir/std/darwin/fs/"
 echo 'mod text; pub use text::read_to_string;' >> "$dir/std/darwin/fs.rt"
+# The table listings crate is generated from Print.antt, as in Stage 1.
+mkdir -p build/compiler/backend/abi/tables/listings/src
+{
+  cat compiler/backend/abi/tables/listings/line.rt
+  "$ANTT" nf --whole --no-cache compiler/backend/abi/tables/assembly/src/Print.antt text | tr -d '"'
+} > build/compiler/backend/abi/tables/listings/src/lib.rt
+# The compiler source hash is generated from the cli/rattle sources, as in Stage 1.
+mkdir -p build/compiler/cli/source-hash/src
+(
+  source bootstrap/steps.sh
+  hash_compiler | compiler/cli/source-hash/quote.sh
+) > build/compiler/cli/source-hash/src/lib.rt
 # Obtain the dependency closure from the same Bazel labels as Stage 1.
 (
   source bootstrap/steps.sh
   declare -A staged=()
-  for crate in $(crates compiler/mir) $(crates compiler/base/memo) $(crates compiler/base/walk) $(crates compiler/base/stack/tests:stack_tests); do
+  for crate in $(crates compiler/mir) $(crates compiler/types) $(crates compiler/base/stack/tests:stack_tests) $(crates compiler/backend/abi/ffi/foreign) $(crates compiler/backend/abi/layout) $(crates compiler/backend/object) $(crates compiler/backend/x86/assembler) $(crates compiler/backend/abi/ffi/adapters) $(crates compiler/backend/runtime) $(crates compiler/backend/abi/ffi/hosted) $(crates compiler/backend/abi/tables/recipes) $(crates compiler/syntax) $(crates compiler/traits) $(crates compiler/resolve) $(crates compiler/body) $(crates compiler/typeck) $(crates compiler/elaborate) $(crates compiler/engine) $(crates compiler/interpreter) $(crates compiler/lower) $(crates compiler/backend/codegen/baseline) $(crates compiler/backend/bodies) $(crates compiler/borrowck) $(crates compiler/driver) $(crates compiler/cli) $(crates compiler/cli/bootstrap); do
     if [[ -n ${staged[$crate]:-} ]]; then continue; fi
     staged[$crate]=yes
     module=$(name "$crate")
@@ -37,15 +49,59 @@ echo 'mod text; pub use text::read_to_string;' >> "$dir/std/darwin/fs.rt"
     elif [[ $module != std && $module != core ]]; then
       ln -s "$PWD/$(dirname "$(root "$crate")")" "$dir/$module"
     fi
-    printf '%s %s/lib.rt' "$module" "$module"
+    printf '%s %s/%s' "$module" "$module" "$(basename "$(root "$crate")")"
     for dep in $(dependencies "$crate"); do printf ' %s' "$(name "$dep")"; done
     printf '\n'
   done
-  echo 'app app/main.rt core std limits base encoding stack stack_tests mir memo walk'
+  echo 'app app/main.rt core std limits base encoding stack stack_tests mir memo walk pool parallel types foreign layout object assembler adapters runtime hosted recipes syntax traits resolve body typeck elaborate engine interpreter lower known codegen baseline bodies borrowck driver files cli bootstrap link_prune link_versions file_header sparse_file lang_items compiler_source'
 ) > "$dir/crates"
 cat > "$dir/app/main.rt" <<'RT'
 use std::collections::VecDeque;
 use std::darwin::fs;
+
+fn worker_checks() -> bool {
+    let started = pool::Started::new();
+    let workers = pool::Pool::noting(2, &started);
+    if workers.threads() != 2 { return false; }
+    let outputs = workers.map(&[1usize, 2, 3, 4, 5, 6, 7, 8], |x| *x * 2);
+    if outputs.len() != 8 { return false; }
+    for (i, output) in outputs.iter().enumerate() {
+        if *output != (i + 1) * 2 { return false; }
+    }
+    workers.end(started);
+    true
+}
+
+fn task_checks() -> bool {
+    let cuts = parallel::cuts(103, 10);
+    if cuts.len() != 11 { return false; }
+    let tickets = pool::Indices::new(cuts.len());
+    let mut position = 0usize;
+    let mut count = 0usize;
+    while let Some(i) = tickets.claim() {
+        if i != count || i >= cuts.len() { return false; }
+        let part = cuts[i];
+        if part.start() != position || part.end() != (position + 10).min(103) { return false; }
+        position = part.end();
+        count += 1;
+    }
+    position == 103 && count == 11 && tickets.claim().is_none()
+}
+
+fn type_checks() -> bool {
+    let level = match types::Level::declared(2) {
+        Some(level) => level,
+        None => return false,
+    };
+    let raised = match level.plus(3) {
+        Some(raised) => raised,
+        None => return false,
+    };
+    if raised.above_declared(2) != Some(3) || raised.above_declared(1).is_some() { return false; }
+    if types::Level::inferred(1).plus(1).is_some() { return false; }
+    let table = types::Table::new();
+    table.len() == 0 && !table.has(types::Ty::from_index(0))
+}
 fn mir_checks() -> bool {
     // Visit a nested loop, then resume at the next statement in the outer body.
     let mut empty = mir::BodyBuf::new();
@@ -157,6 +213,9 @@ fn main() -> u8 {
     if !mir_checks() { return 8; }
     if !memo_checks() { return 9; }
     if !walk_checks() { return 10; }
+    if !task_checks() { return 11; }
+    if !type_checks() { return 12; }
+    if !worker_checks() { return 13; }
     let mut queue = VecDeque::new();
     queue.push_back(base::Span::new(0, config.max_type_depth()));
     let span = match queue.pop_front() {
@@ -184,7 +243,7 @@ test "$(lipo -archs run)" = arm64
 codesign --verify --strict run
 check_status() {
   local result=0
-  ./run || result=$?
+  timeout 90 ./run || result=$?
   if [[ $result != "$1" ]]; then
     echo "Darwin std probe returned $result, expected $1" >&2
     exit 1
@@ -203,4 +262,4 @@ mkdir blocked
 cp source blocked/
 mkdir blocked/output
 (cd blocked && ln -s ../run run && check_status 4)
-echo "Darwin std, encoding, stack, MIR, memo and walk checks passed"
+echo "Darwin std, encoding, stack, MIR, memo, walk, pool, parallel and types checks passed"
